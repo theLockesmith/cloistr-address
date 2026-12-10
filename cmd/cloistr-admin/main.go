@@ -2,8 +2,13 @@
 // (see arbiter/cloistr/architecture/admin-interface.md). Every request is signed
 // as a NIP-98 event; mutations bind the request body via the payload tag.
 //
-// Auth: requests are signed by a NIP-46 remote signer (a "bunker") named by
-// --bunker or CLOISTR_ADMIN_BUNKER, so the admin key never enters this process.
+// Auth: requests are signed by a NIP-46 remote signer (a "bunker"), so the
+// admin key never enters this process. Its bunker:// URL carries a secret, so it
+// is read from the file named by --bunker-file (mode 0600; /dev/stdin reads it
+// from a pipe) or from CLOISTR_ADMIN_BUNKER, and is refused as an argument, where
+// the process list and shell history would show it. Prefer the file: typing
+// CLOISTR_ADMIN_BUNKER=... at a prompt also lands in shell history.
+//
 // The CLI keeps its own NIP-46 client key in CLOISTR_ADMIN_CLIENT_KEY_FILE
 // (default <user config dir>/cloistr-admin/nip46-client.key, created 0600 on
 // first use). Keep that file: the bunker authorizes this client key once, and
@@ -15,7 +20,7 @@
 //
 // Usage:
 //
-//	cloistr-admin [--bunker bunker://...] me
+//	cloistr-admin [--bunker-file <path>] me
 //	cloistr-admin address grant   --user <pubkey> --handle <name> [--domain d] [--display-name n]
 //	cloistr-admin address revoke  --handle <name> [--domain d] --reason <r>
 //	cloistr-admin address transfer --handle <name> --to <pubkey> [--domain d]
@@ -79,7 +84,8 @@ type cli struct {
 	env    func(string) string
 	stdout io.Writer
 	stderr io.Writer
-	bunker string // --bunker, which overrides CLOISTR_ADMIN_BUNKER
+	// bunkerFile is --bunker-file, which overrides CLOISTR_ADMIN_BUNKER.
+	bunkerFile string
 
 	signer      crypto.Signer
 	closeSigner func()
@@ -94,18 +100,25 @@ func run(args []string, env func(string) string, stdout, stderr io.Writer) error
 	}()
 
 	// Global flags come before the command group.
-	for len(args) > 0 && strings.HasPrefix(args[0], "--bunker") {
-		if v, ok := strings.CutPrefix(args[0], "--bunker="); ok {
-			c.bunker = v
-			args = args[1:]
-			continue
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		name, value, hasValue := strings.Cut(strings.TrimLeft(args[0], "-"), "=")
+		if name != "bunker" && name != "bunker-file" {
+			break
 		}
-		if args[0] != "--bunker" || len(args) < 2 {
-			_, _ = fmt.Fprintln(stderr, "--bunker needs a bunker:// URL")
+		args = args[1:]
+		if !hasValue && len(args) > 0 {
+			value, args = args[0], args[1:]
+		}
+		// Never print value here: it may be the URL, secret included.
+		if name == "bunker" || strings.HasPrefix(strings.TrimSpace(value), "bunker:") {
+			_, _ = fmt.Fprintln(stderr, "refused: a bunker URL on the command line exposes its secret in the process list and shell history. Put it in a mode-0600 file and pass --bunker-file <path>, or set CLOISTR_ADMIN_BUNKER. If the URL you just passed is real, replace it.")
 			return errUsage
 		}
-		c.bunker = args[1]
-		args = args[2:]
+		if value == "" {
+			_, _ = fmt.Fprintln(stderr, "--bunker-file needs a path to a file holding the bunker:// URL")
+			return errUsage
+		}
+		c.bunkerFile = value
 	}
 	if len(args) == 0 {
 		usage(stderr)
@@ -141,10 +154,12 @@ func run(args []string, env func(string) string, stdout, stderr io.Writer) error
 
 func usage(w io.Writer) {
 	_, _ = fmt.Fprint(w, `cloistr-admin — Cloistr internal admin CLI
-Usage: cloistr-admin [--bunker bunker://...] <command> ...
+Usage: cloistr-admin [--bunker-file <path>] <command> ...
+  --bunker-file  mode-0600 file holding the bunker:// URL of the NIP-46 signer that
+                 has the admin key (/dev/stdin reads a pipe); overrides CLOISTR_ADMIN_BUNKER
 Env:
   CLOISTR_ADMIN_API              base URL, e.g. https://me.cloistr.xyz
-  CLOISTR_ADMIN_BUNKER           bunker:// URL of the NIP-46 signer holding the admin key
+  CLOISTR_ADMIN_BUNKER           the bunker:// URL itself, if no --bunker-file
   CLOISTR_ADMIN_CLIENT_KEY_FILE  this CLI's own NIP-46 client key (default: user config dir)
   CLOISTR_ADMIN_BUNKER_TIMEOUT   how long to wait for the bunker (default 30s)
   CLOISTR_ADMIN_NSEC             break-glass only: sign with a local key
@@ -431,9 +446,12 @@ func (c *cli) loadSigner() (crypto.Signer, error) {
 	if c.signer != nil {
 		return c.signer, nil
 	}
-	bunker := strings.TrimSpace(c.bunker)
-	if bunker == "" {
-		bunker = strings.TrimSpace(c.env("CLOISTR_ADMIN_BUNKER"))
+	bunker := strings.TrimSpace(c.env("CLOISTR_ADMIN_BUNKER"))
+	if c.bunkerFile != "" {
+		var err error
+		if bunker, err = readBunkerFile(c.bunkerFile); err != nil {
+			return nil, err
+		}
 	}
 	nsec := strings.TrimSpace(c.env("CLOISTR_ADMIN_NSEC"))
 
@@ -457,7 +475,7 @@ func (c *cli) loadSigner() (crypto.Signer, error) {
 		}
 		c.signer, c.closeSigner = s, s.Close
 	case nsec != "":
-		_, _ = fmt.Fprintln(c.stderr, "warning: signing with CLOISTR_ADMIN_NSEC (break-glass). The admin key is in this process's environment; use --bunker or CLOISTR_ADMIN_BUNKER for normal work.")
+		_, _ = fmt.Fprintln(c.stderr, "warning: signing with CLOISTR_ADMIN_NSEC (break-glass). The admin key is in this process's environment; use --bunker-file or CLOISTR_ADMIN_BUNKER for normal work.")
 		sk, err := decodeSecretKey(nsec)
 		if err != nil {
 			return nil, err
@@ -468,9 +486,35 @@ func (c *cli) loadSigner() (crypto.Signer, error) {
 		}
 		c.signer = s
 	default:
-		return nil, fmt.Errorf("no signer: set CLOISTR_ADMIN_BUNKER (or pass --bunker) to the bunker:// URL of the signer holding the admin key; CLOISTR_ADMIN_NSEC is break-glass only")
+		return nil, fmt.Errorf("no signer: pass --bunker-file, or set CLOISTR_ADMIN_BUNKER, with the bunker:// URL of the signer holding the admin key; CLOISTR_ADMIN_NSEC is break-glass only")
 	}
 	return c.signer, nil
+}
+
+// readBunkerFile returns the bunker:// URL in path. A regular file that other
+// users can read is refused, as for the client key; a pipe has no such mode.
+func readBunkerFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("bunker file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("bunker file: %w", err)
+	}
+	if fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 != 0 {
+		return "", fmt.Errorf("bunker file %s is readable by other users; chmod 600 it", path)
+	}
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return "", fmt.Errorf("bunker file: %w", err)
+	}
+	bunker := strings.TrimSpace(string(raw))
+	if bunker == "" {
+		return "", fmt.Errorf("bunker file %s is empty", path)
+	}
+	return bunker, nil
 }
 
 func (c *cli) clientKeyPath() (string, error) {
