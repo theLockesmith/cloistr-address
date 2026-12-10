@@ -119,7 +119,9 @@ CREATE TABLE quota_grants (
     source VARCHAR(20) NOT NULL,
     reference_id TEXT,
     granted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    expires_at TIMESTAMPTZ
+    expires_at TIMESTAMPTZ,
+    -- As in migration 006, and in production (checked 2026-12-10).
+    CONSTRAINT quota_grants_source_check CHECK (source IN ('subscription', 'topup', 'admin'))
 );
 
 CREATE TABLE user_quota_usage (
@@ -263,6 +265,25 @@ CREATE TABLE credit_withdrawals (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     completed_at TIMESTAMPTZ
 );
+
+-- Name pricing (unified-platform-schema.sql), with migration 006's free standard tier.
+CREATE TABLE username_tiers (
+    id SERIAL PRIMARY KEY,
+    tier_name VARCHAR(50) UNIQUE NOT NULL,
+    min_length INTEGER NOT NULL,
+    max_length INTEGER,
+    price_sats BIGINT NOT NULL,
+    description TEXT,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE
+);
+INSERT INTO username_tiers (tier_name, min_length, max_length, price_sats) VALUES
+    ('ultra', 2, 2, 50000), ('premium', 3, 3, 10000), ('short', 4, 5, 5000), ('standard', 6, NULL, 0);
+
+CREATE OR REPLACE FUNCTION get_username_price(username_length INTEGER) RETURNS BIGINT AS $$
+    SELECT price_sats FROM username_tiers
+    WHERE enabled AND username_length >= min_length AND (max_length IS NULL OR username_length <= max_length)
+    ORDER BY price_sats DESC LIMIT 1;
+$$ LANGUAGE sql;
 
 -- products: platform catalog (unified-platform-schema.sql).
 CREATE TABLE products (
