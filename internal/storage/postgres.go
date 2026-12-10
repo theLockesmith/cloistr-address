@@ -603,22 +603,27 @@ type LightningConfigUpdate struct {
 	NWCSecretEncrypted string
 }
 
-func (s *Storage) UpsertLightningConfig(ctx context.Context, addressID int64, mode, proxyAddress string) error {
-	return s.UpsertLightningConfigFull(ctx, addressID, LightningConfigUpdate{
+func (s *Storage) UpsertLightningConfig(ctx context.Context, addressID int64, owner, mode, proxyAddress string) error {
+	return s.UpsertLightningConfigFull(ctx, addressID, owner, LightningConfigUpdate{
 		Mode:         mode,
 		ProxyAddress: proxyAddress,
 	})
 }
 
-// UpsertLightningConfigFull upserts lightning config with all fields including NWC
-func (s *Storage) UpsertLightningConfigFull(ctx context.Context, addressID int64, update LightningConfigUpdate) error {
-	_, err := s.db.ExecContext(ctx, `
+// UpsertLightningConfigFull upserts lightning config with all fields including NWC.
+// It returns ErrNotFound unless owner holds the address at the moment of the
+// write: the row lock waits out a transfer in progress, so a previous owner
+// cannot put their wallet back on an address they have just handed over.
+func (s *Storage) UpsertLightningConfigFull(ctx context.Context, addressID int64, owner string, update LightningConfigUpdate) error {
+	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO address_lightning (
 			address_id, mode, proxy_address,
 			nwc_relay_url, nwc_wallet_pubkey, nwc_secret_encrypted,
 			nwc_error_count, enabled, updated_at
 		)
-		VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), 0, true, NOW())
+		SELECT a.id, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), 0, true, NOW()
+		FROM addresses a WHERE a.id = $1 AND a.pubkey = $7
+		FOR UPDATE
 		ON CONFLICT (address_id) DO UPDATE SET
 			mode = EXCLUDED.mode,
 			proxy_address = CASE WHEN EXCLUDED.mode = 'proxy' THEN EXCLUDED.proxy_address ELSE NULL END,
@@ -629,17 +634,36 @@ func (s *Storage) UpsertLightningConfigFull(ctx context.Context, addressID int64
 			nwc_last_error = CASE WHEN EXCLUDED.mode = 'nwc' THEN NULL ELSE address_lightning.nwc_last_error END,
 			enabled = CASE WHEN EXCLUDED.mode = 'disabled' THEN false ELSE true END,
 			updated_at = NOW()
-	`, addressID, update.Mode, update.ProxyAddress, update.NWCRelayURL, update.NWCWalletPubkey, update.NWCSecretEncrypted)
+	`, addressID, update.Mode, update.ProxyAddress, update.NWCRelayURL, update.NWCWalletPubkey, update.NWCSecretEncrypted, owner)
 	if err != nil {
 		return fmt.Errorf("failed to upsert lightning config: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("failed to upsert lightning config: %w", err)
+	} else if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
 
-// TransferAddress transfers ownership of an address to a new pubkey.
+// clearOwnerSettings removes what the previous owner configured on an address:
+// the wallet that receives its payments, and its relay hints.
+func clearOwnerSettings(ctx context.Context, tx *sql.Tx, addressID int64) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM address_lightning WHERE address_id = $1`, addressID); err != nil {
+		return fmt.Errorf("clear lightning config: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM address_relays WHERE address_id = $1`, addressID); err != nil {
+		return fmt.Errorf("clear relays: %w", err)
+	}
+	return nil
+}
+
+// TransferAddress transfers an address from fromPubkey to newPubkey. It returns
+// ErrNotFound if fromPubkey no longer holds it.
 // It handles is_primary / nip05_active reassignment for both the source and target
-// pubkeys, and writes the ownership interval transition, all within a single tx.
-func (s *Storage) TransferAddress(ctx context.Context, addressID int64, newPubkey string) error {
+// pubkeys, clears the previous owner's settings, and writes the ownership interval
+// transition, all within a single tx.
+func (s *Storage) TransferAddress(ctx context.Context, addressID int64, fromPubkey, newPubkey string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -652,12 +676,13 @@ func (s *Storage) TransferAddress(ctx context.Context, addressID int64, newPubke
 	}
 
 	// Fetch current state of the address being transferred.
-	var fromPubkey, username, domain string
+	var username, domain string
 	var wasPrimary, wasNIP05Active bool
 	err = tx.QueryRowContext(ctx, `
-		SELECT pubkey, username, domain, is_primary, nip05_active
-		FROM addresses WHERE id = $1
-	`, addressID).Scan(&fromPubkey, &username, &domain, &wasPrimary, &wasNIP05Active)
+		SELECT username, domain, is_primary, nip05_active
+		FROM addresses WHERE id = $1 AND pubkey = $2
+		FOR UPDATE
+	`, addressID, fromPubkey).Scan(&username, &domain, &wasPrimary, &wasNIP05Active)
 	if err == sql.ErrNoRows {
 		return ErrNotFound
 	}
@@ -694,6 +719,9 @@ func (s *Storage) TransferAddress(ctx context.Context, addressID int64, newPubke
 	`, addressID, newPubkey, isFirstForTarget)
 	if err != nil {
 		return fmt.Errorf("transfer address: %w", err)
+	}
+	if err := clearOwnerSettings(ctx, tx, addressID); err != nil {
+		return err
 	}
 
 	// Promote another address for the source pubkey if needed.

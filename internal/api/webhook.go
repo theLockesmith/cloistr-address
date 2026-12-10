@@ -177,7 +177,7 @@ func (h *Handler) handleBTCPayWebhook(c *gin.Context) {
 
 	// Auto-configure Lightning proxy if the invoice carried an address.
 	if lnAddr, _ := event.Metadata[MetaLightningAddress].(string); lnAddr != "" {
-		h.autoConfigureLightning(ctx, addr.ID, &lnAddr, username)
+		h.autoConfigureLightning(ctx, addr.ID, pubkey, &lnAddr, username)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"status":   "registered",

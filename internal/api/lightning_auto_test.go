@@ -25,10 +25,10 @@ func TestAutoConfigureLightning_CreatesProxyRow(t *testing.T) {
 	addr := "alice@getalby.com"
 
 	mock.ExpectExec("INSERT INTO address_lightning").
-		WithArgs(int64(42), "proxy", addr, "", "", "").
+		WithArgs(int64(42), "proxy", addr, "", "", "", buyerPubkey).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
-	h.autoConfigureLightning(context.Background(), 42, &addr, "testuser")
+	h.autoConfigureLightning(context.Background(), 42, buyerPubkey, &addr, "testuser")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expected INSERT INTO address_lightning: %v", err)
@@ -39,7 +39,7 @@ func TestAutoConfigureLightning_NilIsNoop(t *testing.T) {
 	h, _ := lightningHandler(t)
 
 	// Should not touch the DB at all.
-	h.autoConfigureLightning(context.Background(), 42, nil, "testuser")
+	h.autoConfigureLightning(context.Background(), 42, buyerPubkey, nil, "testuser")
 	// If it tried a DB call, sqlmock would fail because nothing was expected.
 }
 
@@ -47,7 +47,7 @@ func TestAutoConfigureLightning_EmptyStringIsNoop(t *testing.T) {
 	h, _ := lightningHandler(t)
 	empty := ""
 
-	h.autoConfigureLightning(context.Background(), 42, &empty, "testuser")
+	h.autoConfigureLightning(context.Background(), 42, buyerPubkey, &empty, "testuser")
 }
 
 func TestAutoConfigureLightning_FailureDoesNotPanic(t *testing.T) {
@@ -56,11 +56,11 @@ func TestAutoConfigureLightning_FailureDoesNotPanic(t *testing.T) {
 	addr := "bob@walletofsatoshi.com"
 
 	mock.ExpectExec("INSERT INTO address_lightning").
-		WithArgs(int64(99), "proxy", addr, "", "", "").
+		WithArgs(int64(99), "proxy", addr, "", "", "", buyerPubkey).
 		WillReturnError(context.DeadlineExceeded)
 
 	// Must not panic or propagate the error.
-	h.autoConfigureLightning(context.Background(), 99, &addr, "testuser")
+	h.autoConfigureLightning(context.Background(), 99, buyerPubkey, &addr, "testuser")
 
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
@@ -125,5 +125,5 @@ func TestIsValidLightningAddress(t *testing.T) {
 // if the storage signature changes, this file stops building.
 var _ = func() {
 	var s *storage.Storage
-	_ = s.UpsertLightningConfig(context.Background(), 0, "", "")
+	_ = s.UpsertLightningConfig(context.Background(), 0, "", "", "")
 }

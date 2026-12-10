@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -322,7 +323,11 @@ func (h *Handler) updateLightningConfig(c *gin.Context) {
 		update.NWCSecretEncrypted = encryptedSecret
 	}
 
-	err = h.store.UpsertLightningConfigFull(ctx, address.ID, update)
+	err = h.store.UpsertLightningConfigFull(ctx, address.ID, pubkey, update)
+	if errors.Is(err, storage.ErrNotFound) {
+		c.JSON(http.StatusConflict, gin.H{"error": "This address is no longer yours"})
+		return
+	}
 	if err != nil {
 		slog.Error("failed to update lightning config", "address_id", address.ID, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update configuration"})
@@ -419,7 +424,11 @@ func (h *Handler) transferAddress(c *gin.Context) {
 
 	// Perform transfer. TransferAddress now handles is_primary/nip05_active
 	// reassignment and ownership intervals internally.
-	err = h.store.TransferAddress(ctx, address.ID, req.NewPubkey)
+	err = h.store.TransferAddress(ctx, address.ID, pubkey, req.NewPubkey)
+	if errors.Is(err, storage.ErrNotFound) {
+		c.JSON(http.StatusConflict, gin.H{"error": "This address is no longer yours"})
+		return
+	}
 	if err != nil {
 		slog.Error("failed to transfer address", "address_id", address.ID, "new_pubkey", req.NewPubkey, "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Transfer failed"})

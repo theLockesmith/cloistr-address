@@ -62,20 +62,6 @@ type CreditBalanceResponse struct {
 	BalanceSats int64 `json:"balance_sats"`
 }
 
-// CreditWithdrawRequest represents a withdrawal request
-type CreditWithdrawRequest struct {
-	AmountSats       int64  `json:"amount_sats" binding:"required,min=1"`
-	LightningAddress string `json:"lightning_address" binding:"required"`
-}
-
-// CreditWithdrawResponse represents a withdrawal response
-type CreditWithdrawResponse struct {
-	WithdrawalID int64  `json:"withdrawal_id"`
-	AmountSats   int64  `json:"amount_sats"`
-	Status       string `json:"status"`
-	Message      string `json:"message"`
-}
-
 // getPurchaseQuote returns a quote for purchasing a username
 // POST /api/v1/purchase/quote
 func (h *Handler) getPurchaseQuote(c *gin.Context) {
@@ -276,7 +262,7 @@ func (h *Handler) createPurchaseInvoice(c *gin.Context) {
 		)
 
 		// Auto-configure Lightning proxy if the caller provided an address.
-		h.autoConfigureLightning(ctx, addr.ID, req.LightningAddress, username)
+		h.autoConfigureLightning(ctx, addr.ID, pubkey, req.LightningAddress, username)
 
 		c.JSON(http.StatusCreated, gin.H{
 			"success":        true,
@@ -398,66 +384,13 @@ func (h *Handler) getCredits(c *gin.Context) {
 	})
 }
 
-// withdrawCredits initiates a credit withdrawal to a Lightning address
+// withdrawCredits refuses every withdrawal, before touching the balance: there
+// is no payout behind it, so accepting one would take the credits and pay nobody.
 // POST /api/v1/credits/withdraw
 func (h *Handler) withdrawCredits(c *gin.Context) {
-	ctx := c.Request.Context()
-	pubkey := auth.GetPubkey(c)
-
-	var req CreditWithdrawRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request: " + err.Error()})
-		return
-	}
-
-	// Validate Lightning address format
-	if !isValidLightningAddress(req.LightningAddress) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid Lightning address format"})
-		return
-	}
-
-	// Check minimum withdrawal (must cover potential routing fees)
-	const minWithdrawal = 100 // 100 sats minimum
-	if req.AmountSats < minWithdrawal {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error":   "Withdrawal amount too small",
-			"minimum": minWithdrawal,
-		})
-		return
-	}
-
-	// Create withdrawal request (atomically deducts credits)
-	withdrawal, err := h.store.CreateWithdrawalRequest(ctx, pubkey, req.AmountSats, req.LightningAddress)
-	if err != nil {
-		if errors.Is(err, storage.ErrInsufficientCredits) {
-			credits, _ := h.store.GetCredits(ctx, pubkey)
-			c.JSON(http.StatusBadRequest, gin.H{
-				"error":          "Insufficient credits",
-				"available_sats": credits,
-				"requested_sats": req.AmountSats,
-			})
-			return
-		}
-		slog.Error("failed to create withdrawal", "pubkey", pubkey, "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Service error"})
-		return
-	}
-
-	slog.Info("created withdrawal request",
-		"withdrawal_id", withdrawal.ID,
-		"pubkey", pubkey,
-		"amount_sats", req.AmountSats,
-		"lightning_address", req.LightningAddress,
-	)
-
-	// TODO: Queue withdrawal for processing via LND
-	// For now, the withdrawal is in "pending" state
-
-	c.JSON(http.StatusAccepted, CreditWithdrawResponse{
-		WithdrawalID: withdrawal.ID,
-		AmountSats:   withdrawal.AmountSats,
-		Status:       withdrawal.Status,
-		Message:      "Withdrawal request created. Payment will be processed shortly.",
+	c.JSON(http.StatusServiceUnavailable, gin.H{
+		"error": "Withdrawals are not available yet. Your credits have not been touched, and you can still spend them on addresses.",
+		"code":  "withdrawals_unavailable",
 	})
 }
 
@@ -487,11 +420,11 @@ func refund(ctx context.Context, h *Handler, pubkey string, amount int64, reason
 // configure lightning manually via PUT /api/v1/addresses/lightning, which is
 // no worse than the status quo. We log at WARN, not ERROR, because the address
 // itself was registered successfully.
-func (h *Handler) autoConfigureLightning(ctx context.Context, addressID int64, lnAddress *string, username string) {
+func (h *Handler) autoConfigureLightning(ctx context.Context, addressID int64, owner string, lnAddress *string, username string) {
 	if lnAddress == nil || *lnAddress == "" {
 		return
 	}
-	err := h.store.UpsertLightningConfig(ctx, addressID, "proxy", *lnAddress)
+	err := h.store.UpsertLightningConfig(ctx, addressID, owner, "proxy", *lnAddress)
 	if err != nil {
 		slog.Warn("failed to auto-configure lightning proxy on registration",
 			"address_id", addressID,
