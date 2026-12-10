@@ -489,20 +489,46 @@ func (s *Storage) ListStorageTopups(ctx context.Context) ([]StorageTopup, error)
 	return out, rows.Err()
 }
 
-// AddQuotaGrant records quota bought for a pubkey.
+// GrantSourceTopup marks a grant as bought. The quota_grants source constraint
+// allows only subscription, topup and admin.
+const GrantSourceTopup = "topup"
+
+// AddInvoiceGrantsOnce records the quota an invoice bought, all of it or none,
+// at most once per invoice. BTCPay redelivers webhooks, sometimes while the
+// first delivery is still running: the lock makes the second one wait and then
+// see the grants. Returns false when they were already there.
 //
-// expiresAt nil means the grant does not lapse. reference_id is the invoice ID,
-// which is what makes settlement idempotent: the same invoice must not grant
-// twice if BTCPay retries the webhook.
-func (s *Storage) AddQuotaGrant(ctx context.Context, pubkey, quotaTypeID string, bytes int64, source, referenceID string, expiresAt *time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO quota_grants (pubkey, quota_type_id, bytes, source, reference_id, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, pubkey, quotaTypeID, bytes, source, referenceID, expiresAt)
+// expiresAt nil means the grants do not lapse.
+func (s *Storage) AddInvoiceGrantsOnce(ctx context.Context, invoiceID, pubkey string, quotas map[string]int64, expiresAt *time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to add quota grant: %w", err)
+		return false, fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }() // ErrTxDone after Commit is expected
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('quota_grants:' || $1, 0))`, invoiceID); err != nil {
+		return false, fmt.Errorf("failed to lock invoice: %w", err)
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM quota_grants WHERE reference_id = $1)`, invoiceID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("failed to check quota grant: %w", err)
+	}
+	if exists {
+		return false, nil
+	}
+	for quotaTypeID, bytes := range quotas {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO quota_grants (pubkey, quota_type_id, bytes, source, reference_id, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, pubkey, quotaTypeID, bytes, GrantSourceTopup, invoiceID, expiresAt); err != nil {
+			return false, fmt.Errorf("failed to add quota grant: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit: %w", err)
+	}
+	return true, nil
 }
 
 // QuotaGrantExists reports whether a grant has already been recorded for this
