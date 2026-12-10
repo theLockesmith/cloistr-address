@@ -58,6 +58,16 @@ CREATE TABLE address_lightning (
     nwc_error_count INTEGER DEFAULT 0
 );
 
+-- From unified-platform-schema.sql.
+CREATE TABLE address_relays (
+    id SERIAL PRIMARY KEY,
+    address_id INTEGER NOT NULL REFERENCES addresses(id) ON DELETE CASCADE,
+    relay_url TEXT NOT NULL CONSTRAINT relay_url_format CHECK (relay_url ~ '^wss?://'),
+    priority INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT unique_address_relay UNIQUE (address_id, relay_url)
+);
+
 CREATE TABLE reserved_usernames (
     username VARCHAR(50) NOT NULL PRIMARY KEY,
     reserved_for_pubkey CHAR(64),
@@ -239,6 +249,20 @@ CREATE TABLE credit_history (
 );
 CREATE INDEX idx_credit_history_pubkey ON credit_history(pubkey);
 CREATE INDEX idx_credit_history_created ON credit_history(created_at);
+
+-- From migration 002.
+CREATE TABLE credit_withdrawals (
+    id SERIAL PRIMARY KEY,
+    pubkey VARCHAR(64) NOT NULL,
+    amount_sats BIGINT NOT NULL CONSTRAINT amount_positive CHECK (amount_sats > 0),
+    lightning_address TEXT NOT NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending'
+        CONSTRAINT status_check CHECK (status IN ('pending', 'processing', 'completed', 'failed')),
+    payment_hash TEXT,
+    error_message TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+);
 
 -- products: platform catalog (unified-platform-schema.sql).
 CREATE TABLE products (
