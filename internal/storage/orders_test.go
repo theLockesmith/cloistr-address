@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -116,5 +117,55 @@ func TestReturnAbandonedOrderCredits(t *testing.T) {
 	}
 	if got := creditBalance(t, s, pk); got != 400 {
 		t.Fatalf("balance after second sweep = %d, want 400", got)
+	}
+}
+
+// One order whose credit cannot be returned does not stop the others: the
+// sweep returns every other abandoned order's credit and reports the failure.
+func TestReturnAbandonedOrderCredits_OneFailingOrderDoesNotBlockTheRest(t *testing.T) {
+	s, done := testStore(t)
+	defer done()
+	ctx := context.Background()
+
+	open := func(pk string, age string) string {
+		t.Helper()
+		order := "sweep-" + pk[:12]
+		if err := s.AddCredits(ctx, pk, 100, "test", "seed"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.OpenAddressOrder(ctx, order, pk, "sweep"+pk[:8], 100); err != nil {
+			t.Fatalf("OpenAddressOrder: %v", err)
+		}
+		if _, err := s.db.Exec(`UPDATE address_orders SET created_at = NOW() - $2::interval WHERE order_id = $1`, order, age); err != nil {
+			t.Fatal(err)
+		}
+		return order
+	}
+	// The failing order is the oldest, so a sweep that stops at it returns nothing.
+	bad := randPubkey(t)
+	defer cleanupOrders(t, s, bad)
+	badOrder := open(bad, "3 hours")
+	// Returning 100 more to this balance overflows BIGINT: a real database error.
+	if _, err := s.db.Exec(`UPDATE pubkey_credits SET balance_sats = 9223372036854775807 - 50 WHERE pubkey = $1`, bad); err != nil {
+		t.Fatal(err)
+	}
+	good := []string{randPubkey(t), randPubkey(t)}
+	for _, pk := range good {
+		defer cleanupOrders(t, s, pk)
+		open(pk, "2 hours")
+	}
+
+	_, _, err := s.ReturnAbandonedOrderCredits(ctx, time.Hour)
+	if err == nil || !strings.Contains(err.Error(), badOrder) {
+		t.Errorf("err = %v, want an error naming %s", err, badOrder)
+	}
+	for _, pk := range good {
+		if got := creditBalance(t, s, pk); got != 100 {
+			t.Errorf("balance of a good order's buyer = %d, want 100 (credit returned)", got)
+		}
+	}
+	var held bool
+	if err := s.db.QueryRow(`SELECT credit_held FROM address_orders WHERE order_id = $1`, badOrder).Scan(&held); err != nil || !held {
+		t.Errorf("failing order credit_held = (%v, %v), want (true, nil): still held for the next sweep", held, err)
 	}
 }
