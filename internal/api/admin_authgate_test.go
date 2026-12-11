@@ -50,7 +50,7 @@ func TestAdminRoutesRejectMissingAuth(t *testing.T) {
 		{"POST", "/admin/v1/credits/grant"},
 	}
 	for _, c := range cases {
-		req := httptest.NewRequest(c.method, "http://me.cloistr.xyz"+c.path, nil)
+		req := httptest.NewRequest(c.method, "https://me.cloistr.xyz"+c.path, nil)
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		if w.Code != 401 {
@@ -61,7 +61,7 @@ func TestAdminRoutesRejectMissingAuth(t *testing.T) {
 
 func TestAdminRouteRejectsBadSignature(t *testing.T) {
 	r := adminRouter()
-	req := httptest.NewRequest("GET", "http://me.cloistr.xyz/admin/v1/me", nil)
+	req := httptest.NewRequest("GET", "https://me.cloistr.xyz/admin/v1/me", nil)
 	// Structurally valid header, garbage event -> signature/parse fails.
 	req.Header.Set("Authorization", "Nostr "+"bm90LWEtdmFsaWQtZXZlbnQ=")
 	w := httptest.NewRecorder()
@@ -74,7 +74,7 @@ func TestAdminRouteRejectsBadSignature(t *testing.T) {
 func TestAdminMutationRejectsMissingPayloadTag(t *testing.T) {
 	r := adminRouter()
 	sk := nostr.GeneratePrivateKey()
-	const url = "http://me.cloistr.xyz/admin/v1/addresses/grant"
+	const url = "https://me.cloistr.xyz/admin/v1/addresses/grant"
 	body := `{"pubkey":"` + strings.Repeat("a", 64) + `","username":"x"}`
 
 	// Valid NIP-98 signature over method+URL, but WITHOUT a payload tag binding the body.
@@ -98,7 +98,7 @@ func TestAdminMutationRejectsMissingPayloadTag(t *testing.T) {
 func TestAdminMutationRejectsTamperedBody(t *testing.T) {
 	r := adminRouter()
 	sk := nostr.GeneratePrivateKey()
-	const url = "http://me.cloistr.xyz/admin/v1/addresses/grant"
+	const url = "https://me.cloistr.xyz/admin/v1/addresses/grant"
 	orig := `{"username":"chuck"}`
 	header := signLikeCLI(t, sk, "POST", url, []byte(orig)) // includes payload=sha256(orig)
 

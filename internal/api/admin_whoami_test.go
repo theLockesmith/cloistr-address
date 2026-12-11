@@ -53,7 +53,7 @@ func newUser(t *testing.T, db *sql.DB, admin bool) (sk, pk string) {
 
 func adminGet(t *testing.T, r http.Handler, sk, path string) *httptest.ResponseRecorder {
 	t.Helper()
-	u := "http://example.com" + path
+	u := "https://me.cloistr.xyz" + path
 	req := httptest.NewRequest("GET", u, nil)
 	if sk != "" {
 		req.Header.Set("Authorization", signLikeCLI(t, sk, "GET", u, nil))

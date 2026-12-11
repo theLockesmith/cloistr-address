@@ -109,7 +109,7 @@ func (h *Handler) Router() *gin.Engine {
 
 	// One validator, shared by the required-auth middleware below and the
 	// OPTIONAL one on the availability check.
-	nip98Validator := auth.NewNIP98Validator(auth.DefaultNIP98Config())
+	nip98Validator := auth.NewNIP98Validator(h.nip98Config())
 
 	// Public API endpoints
 	api := r.Group("/api/v1")
@@ -199,6 +199,17 @@ func (h *Handler) Router() *gin.Engine {
 	return r
 }
 
+// nip98Config is the NIP-98 validation for this service's own origins.
+func (h *Handler) nip98Config() auth.NIP98Config {
+	cfg := auth.DefaultNIP98Config()
+	cfg.RequirePayloadHash = true
+	cfg.Origins = h.cfg.NIP98Origins
+	if len(cfg.Origins) == 0 {
+		cfg.Origins = config.DefaultNIP98Origins(h.cfg.Domain)
+	}
+	return cfg
+}
+
 // nip98AuthMiddleware authenticates the request via NIP-98 and auto-provisions the
 // caller's platform identity. Extension/NIP-07 users never go through a registration
 // flow, so without this they'd have no users row — and has_service_access() now checks
@@ -208,7 +219,8 @@ func (h *Handler) Router() *gin.Engine {
 // it never adds latency to or fails the request.
 func (h *Handler) nip98AuthMiddleware(validator *auth.NIP98Validator) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		pubkey, err := validator.ValidateRequest(c.Request)
+		// Each signed header is accepted once (migration 017).
+		pubkey, err := validator.ValidateRequestOnce(c.Request, h.store)
 		if err != nil {
 			slog.Debug("NIP-98 auth failed", "error", err, "path", c.Request.URL.Path)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
@@ -269,6 +281,9 @@ func isNameClaimPath(path string) bool {
 }
 
 // optionalNIP98Middleware identifies the caller when it can, and never rejects.
+//
+// It does not record the event as used: a refused reuse would only make the
+// caller anonymous here, which is worse than identifying them twice.
 //
 // Unlike nip98AuthMiddleware it does not 401: an absent or invalid header simply
 // leaves the pubkey unset and the handler answers anonymously. It also does NOT

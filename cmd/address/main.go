@@ -52,6 +52,17 @@ func main() {
 	// stopped in between), once that invoice would have expired.
 	go sweepAbandonedOrders(store)
 
+	// Used NIP-98 events are kept a few minutes; drop the expired ones.
+	go func() {
+		for ; ; time.Sleep(10 * time.Minute) {
+			if n, err := store.PruneNIP98Events(context.Background()); err != nil {
+				slog.Warn("prune used NIP-98 events failed", "error", err)
+			} else if n > 0 {
+				slog.Debug("pruned used NIP-98 events", "count", n)
+			}
+		}
+	}()
+
 	// Create router
 	router := handler.Router()
 

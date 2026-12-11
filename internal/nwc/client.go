@@ -31,6 +31,7 @@ var (
 	ErrWalletError  = errors.New("wallet returned error")
 	ErrEncryption   = errors.New("encryption/decryption failed")
 	ErrNotConnected = errors.New("not connected to relay")
+	ErrBadResponse  = errors.New("unreadable response from wallet")
 )
 
 // ConnectionConfig holds parsed NWC connection details
@@ -166,7 +167,7 @@ func (c *Client) Connect(ctx context.Context) error {
 // Close closes the relay connection
 func (c *Client) Close() {
 	if c.relay != nil {
-// Close() has no error to return to its caller, and a failed close on a
+		// Close() has no error to return to its caller, and a failed close on a
 		// relay we are done with changes nothing.
 		_ = c.relay.Close()
 	}
@@ -246,17 +247,7 @@ func (c *Client) sendRequest(ctx context.Context, req NWCRequest) (*NWCResponse,
 	defer sub.Unsub()
 
 	// Handle incoming events
-	go func() {
-		for ev := range sub.Events {
-			resp, err := c.handleResponse(ev)
-			if err != nil {
-				slog.Debug("failed to handle response", "error", err)
-				continue
-			}
-			respChan <- resp
-			return
-		}
-	}()
+	go c.readResponses(sub.Events, respChan, errChan)
 
 	// Publish the request
 	if err := c.relay.Publish(ctx, event); err != nil {
@@ -280,21 +271,39 @@ func (c *Client) sendRequest(ctx context.Context, req NWCRequest) (*NWCResponse,
 	}
 }
 
+// readResponses sends the first readable response to respChan. It runs in its
+// own goroutine on content the wallet chose, where a panic would end the whole
+// process, so a panic is reported on errChan instead. Both channels need room
+// for one value.
+func (c *Client) readResponses(events <-chan *nostr.Event, respChan chan<- *NWCResponse, errChan chan<- error) {
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("panic reading wallet response", "panic", p)
+			errChan <- ErrBadResponse
+		}
+	}()
+	for ev := range events {
+		resp, err := c.handleResponse(ev)
+		if err != nil {
+			slog.Debug("failed to handle response", "error", err)
+			continue
+		}
+		respChan <- resp
+		return
+	}
+}
+
 // handleResponse decrypts and parses a response event
 func (c *Client) handleResponse(event *nostr.Event) (*NWCResponse, error) {
-	// Decrypt the content
-	decrypted, err := c.decrypt(event.Content)
+	// A wallet may answer a NIP-44 request in NIP-04. Read the reply either
+	// way, without changing how the client encrypts: that is shared by every
+	// request on the client, and one reply is not a reason to downgrade them.
+	decrypted, err := c.decrypt(event.Content, c.useNIP44)
+	if err != nil && c.useNIP44 {
+		decrypted, err = c.decrypt(event.Content, false)
+	}
 	if err != nil {
-		// If NIP-44 fails, try NIP-04
-		if c.useNIP44 {
-			c.useNIP44 = false
-			decrypted, err = c.decrypt(event.Content)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrEncryption, err)
-			}
-		} else {
-			return nil, fmt.Errorf("%w: %v", ErrEncryption, err)
-		}
+		return nil, fmt.Errorf("%w: %v", ErrEncryption, err)
 	}
 
 	// Parse the response
@@ -326,14 +335,14 @@ func (c *Client) encrypt(content string) (string, error) {
 }
 
 // decrypt decrypts content from the wallet using NIP-44 or NIP-04
-func (c *Client) decrypt(content string) (string, error) {
-	if c.useNIP44 {
+func (c *Client) decrypt(content string, useNIP44 bool) (string, error) {
+	if useNIP44 {
 		// NIP-44 decryption
 		conversationKey, err := nip44.GenerateConversationKey(c.config.WalletPubkey, c.clientSecret)
 		if err != nil {
 			return "", err
 		}
-		return nip44.Decrypt(content, conversationKey)
+		return decryptNIP44(content, conversationKey)
 	}
 
 	// NIP-04 decryption (fallback) - compute shared secret first
@@ -341,7 +350,7 @@ func (c *Client) decrypt(content string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return nip04.Decrypt(content, sharedSecret)
+	return decryptNIP04(content, sharedSecret)
 }
 
 // SetEncryptionMode sets whether to use NIP-44 (true) or NIP-04 (false)

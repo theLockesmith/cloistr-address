@@ -18,6 +18,15 @@ type Config struct {
 	InternalAPI   InternalAPIConfig
 	EmailInternal EmailInternalConfig
 	NWC           NWCConfig
+	// NIP98Origins are the origins (scheme://host) a NIP-98 signed URL may
+	// name. NIP98_ORIGINS, comma-separated; default DefaultNIP98Origins(Domain).
+	NIP98Origins []string
+}
+
+// DefaultNIP98Origins are the hosts that route the API to this service:
+// me.<domain> and the bare domain, over https.
+func DefaultNIP98Origins(domain string) []string {
+	return []string{"https://me." + domain, "https://" + domain}
 }
 
 // EmailInternalConfig points at cloistr-email's internal domain-admin API.
@@ -108,6 +117,8 @@ func Load() (*Config, error) {
 			EncryptionKey: getEnv("NWC_ENCRYPTION_KEY", ""),
 		},
 	}
+
+	cfg.NIP98Origins = getEnvSlice("NIP98_ORIGINS", DefaultNIP98Origins(cfg.Domain))
 
 	// Validate required fields
 	if cfg.Database.Password == "" {
