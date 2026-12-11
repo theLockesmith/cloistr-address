@@ -84,7 +84,7 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 	validator := auth.NewNIP98Validator(h.nip98Config())
 	return func(c *gin.Context) {
 		// 1. Core NIP-98 validation (signature, drift, URL, method) -> pubkey.
-		pubkey, err := validator.ValidateRequest(c.Request)
+		pubkey, err := validator.ValidateRequestOnce(c.Request, h.store)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 				"error":   "Authentication required",

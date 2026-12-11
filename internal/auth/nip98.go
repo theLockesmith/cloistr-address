@@ -108,46 +108,68 @@ func normalizeOrigin(o string) string {
 // ValidateRequest validates a NIP-98 Authorization header
 // Returns the authenticated pubkey on success
 func (v *NIP98Validator) ValidateRequest(r *http.Request) (string, error) {
+	event, err := v.validate(r)
+	if err != nil {
+		return "", err
+	}
+	return event.PubKey, nil
+}
+
+// validate runs every check on the request's NIP-98 event and returns it.
+func (v *NIP98Validator) validate(r *http.Request) (*nostr.Event, error) {
 	authHeader := r.Header.Get("Authorization")
 	if authHeader == "" {
-		return "", ErrMissingAuth
+		return nil, ErrMissingAuth
 	}
 
 	if !strings.HasPrefix(authHeader, "Nostr ") {
-		return "", ErrInvalidFormat
+		return nil, ErrInvalidFormat
 	}
 
 	// Decode base64 event
 	base64Event := strings.TrimPrefix(authHeader, "Nostr ")
 	eventJSON, err := base64.StdEncoding.DecodeString(base64Event)
 	if err != nil {
-		return "", ErrInvalidBase64
+		return nil, ErrInvalidBase64
 	}
 
 	// Parse event
 	var event nostr.Event
 	if err := json.Unmarshal(eventJSON, &event); err != nil {
-		return "", ErrInvalidEvent
+		return nil, ErrInvalidEvent
 	}
 
 	// Validate event
 	if err := v.validateEvent(&event, r); err != nil {
-		return "", err
+		return nil, err
 	}
 	if v.config.RequirePayloadHash {
 		if err := checkPayload(&event, r); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 
-	return event.PubKey, nil
+	return &event, nil
 }
 
 // ValidateRequestOnce is ValidateRequest that accepts each event once: the
 // event is recorded in used after every other check passes, and refused if
 // it was recorded before or the record cannot be checked.
 func (v *NIP98Validator) ValidateRequestOnce(r *http.Request, used UsedEvents) (string, error) {
-	return v.ValidateRequest(r)
+	event, err := v.validate(r)
+	if err != nil {
+		return "", err
+	}
+	expires := event.CreatedAt.Time().Add(5 * v.config.MaxTimeDrift)
+	fresh, err := used.MarkNIP98EventUsed(r.Context(), event.ID, expires)
+	if err != nil {
+		slog.Error("NIP-98 used-event record failed", "error", err)
+		return "", ErrReplayCheck
+	}
+	if !fresh {
+		return "", ErrReplayed
+	}
+	return event.PubKey, nil
 }
 
 // validateEvent validates all NIP-98 requirements

@@ -219,7 +219,8 @@ func (h *Handler) nip98Config() auth.NIP98Config {
 // it never adds latency to or fails the request.
 func (h *Handler) nip98AuthMiddleware(validator *auth.NIP98Validator) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		pubkey, err := validator.ValidateRequest(c.Request)
+		// Each signed header is accepted once (migration 017).
+		pubkey, err := validator.ValidateRequestOnce(c.Request, h.store)
 		if err != nil {
 			slog.Debug("NIP-98 auth failed", "error", err, "path", c.Request.URL.Path)
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
@@ -280,6 +281,9 @@ func isNameClaimPath(path string) bool {
 }
 
 // optionalNIP98Middleware identifies the caller when it can, and never rejects.
+//
+// It does not record the event as used: a refused reuse would only make the
+// caller anonymous here, which is worse than identifying them twice.
 //
 // Unlike nip98AuthMiddleware it does not 401: an absent or invalid header simply
 // leaves the pubkey unset and the handler answers anonymously. It also does NOT
