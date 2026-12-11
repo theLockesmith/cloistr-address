@@ -39,6 +39,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -388,10 +389,18 @@ func (c *cli) do(method, path string, body map[string]any) error {
 
 // signNIP98 builds a kind-27235 event over method+URL (+payload hash for bodies),
 // has signer sign it, and returns the "Nostr <base64>" Authorization header value.
+// A random nonce tag makes every header a different event: two identical
+// requests in the same second would otherwise sign the same one, and a server
+// that accepts each event once would refuse the second.
 func signNIP98(ctx context.Context, signer crypto.Signer, method, fullURL string, body []byte) (string, error) {
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("nonce: %w", err)
+	}
 	tags := nostr.Tags{
 		nostr.Tag{"u", fullURL},
 		nostr.Tag{"method", method},
+		nostr.Tag{"nonce", hex.EncodeToString(nonce)},
 	}
 	if len(body) > 0 {
 		sum := sha256.Sum256(body)
