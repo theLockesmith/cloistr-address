@@ -193,8 +193,9 @@ func (s *Storage) SettleAddressOrder(ctx context.Context, orderID, invoiceID, do
 			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT retake`); err != nil {
 				return nil, fmt.Errorf("rollback to savepoint: %w", err)
 			}
-			// The part payment is already credited: credit the rest.
-			return s.creditOrder(ctx, tx, orderID, invoiceID, o, paidSats-o.paidCredited, false, CreditReasonOrderShort)
+			// The part payment is already credited: credit the rest, and the
+			// order's credit if it is still taken.
+			return s.creditOrder(ctx, tx, orderID, invoiceID, o, paidSats-o.paidCredited, o.creditHeld, CreditReasonOrderShort)
 		default:
 			return nil, err
 		}
