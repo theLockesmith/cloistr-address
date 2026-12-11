@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -26,32 +27,47 @@ const (
 	// DefaultMaxTimeDrift is the maximum allowed timestamp drift (60 seconds per NIP-98 spec)
 	DefaultMaxTimeDrift = 60 * time.Second
 
+	// DefaultUsedEventTimeout bounds recording a used event (as cloistr-relay).
+	DefaultUsedEventTimeout = 5 * time.Second
+
 	// PubkeyContextKey is the context key for the authenticated pubkey
 	PubkeyContextKey = "auth_pubkey"
 )
 
 var (
-	ErrMissingAuth   = errors.New("missing Authorization header")
-	ErrInvalidFormat = errors.New("invalid Authorization format, expected 'Nostr <base64>'")
-	ErrInvalidBase64 = errors.New("invalid base64 encoding")
-	ErrInvalidEvent  = errors.New("invalid event JSON")
-	ErrWrongKind     = errors.New("invalid event kind, expected 27235")
-	ErrInvalidID     = errors.New("event id does not match the event")
-	ErrInvalidSig    = errors.New("invalid signature")
-	ErrExpiredEvent  = errors.New("event timestamp too old or in future")
-	ErrMissingURL    = errors.New("missing 'u' (URL) tag")
-	ErrURLMismatch   = errors.New("URL mismatch")
-	ErrMissingMethod = errors.New("missing 'method' tag")
-	ErrMethodMismatch = errors.New("method mismatch")
-	ErrBodyTooLarge    = errors.New("request body too large")
+	ErrMissingAuth     = errors.New("missing Authorization header")
+	ErrInvalidFormat   = errors.New("invalid Authorization format, expected 'Nostr <base64>'")
+	ErrInvalidBase64   = errors.New("invalid base64 encoding")
+	ErrInvalidEvent    = errors.New("invalid event JSON")
+	ErrWrongKind       = errors.New("invalid event kind, expected 27235")
+	ErrInvalidID       = errors.New("event id does not match the event")
+	ErrInvalidSig      = errors.New("invalid signature")
+	ErrExpiredEvent    = errors.New("event timestamp too old or in future")
+	ErrMissingURL      = errors.New("missing 'u' (URL) tag")
+	ErrURLMismatch     = errors.New("URL mismatch")
+	ErrMissingMethod   = errors.New("missing 'method' tag")
+	ErrMethodMismatch  = errors.New("method mismatch")
+	ErrReplayed        = errors.New("event already used")
+	ErrReplayCheck     = errors.New("could not check the event is unused")
+	ErrBodyTooLarge = errors.New("request body too large")
 	ErrMissingPayload  = errors.New("signed request missing payload tag for body")
 	ErrPayloadMismatch = errors.New("body does not match signed payload hash")
 )
+
+// UsedEvents records the NIP-98 events a service has accepted.
+type UsedEvents interface {
+	// MarkNIP98EventUsed records eventID until expires. It returns false when
+	// the event was already recorded.
+	MarkNIP98EventUsed(ctx context.Context, eventID string, expires time.Time) (bool, error)
+}
 
 // NIP98Config configures NIP-98 validation
 type NIP98Config struct {
 	MaxTimeDrift       time.Duration
 	RequirePayloadHash bool
+	// UsedEventTimeout bounds recording a used event; past it the request
+	// is refused. Default DefaultUsedEventTimeout.
+	UsedEventTimeout time.Duration
 	// Origins are the scheme://host values a signed URL may name, such as
 	// https://me.cloistr.xyz. A URL with any other origin is refused.
 	Origins []string
@@ -76,6 +92,9 @@ func NewNIP98Validator(config NIP98Config) *NIP98Validator {
 	if config.MaxTimeDrift == 0 {
 		config.MaxTimeDrift = DefaultMaxTimeDrift
 	}
+	if config.UsedEventTimeout == 0 {
+		config.UsedEventTimeout = DefaultUsedEventTimeout
+	}
 	origins := make(map[string]bool, len(config.Origins))
 	for _, o := range config.Origins {
 		if o = normalizeOrigin(o); o != "" {
@@ -98,38 +117,69 @@ func normalizeOrigin(o string) string {
 // ValidateRequest validates a NIP-98 Authorization header
 // Returns the authenticated pubkey on success
 func (v *NIP98Validator) ValidateRequest(r *http.Request) (string, error) {
+	event, err := v.validate(r)
+	if err != nil {
+		return "", err
+	}
+	return event.PubKey, nil
+}
+
+// validate runs every check on the request's NIP-98 event and returns it.
+func (v *NIP98Validator) validate(r *http.Request) (*nostr.Event, error) {
 	authHeader := r.Header.Get("Authorization")
 	if authHeader == "" {
-		return "", ErrMissingAuth
+		return nil, ErrMissingAuth
 	}
 
 	if !strings.HasPrefix(authHeader, "Nostr ") {
-		return "", ErrInvalidFormat
+		return nil, ErrInvalidFormat
 	}
 
 	// Decode base64 event
 	base64Event := strings.TrimPrefix(authHeader, "Nostr ")
 	eventJSON, err := base64.StdEncoding.DecodeString(base64Event)
 	if err != nil {
-		return "", ErrInvalidBase64
+		return nil, ErrInvalidBase64
 	}
 
 	// Parse event
 	var event nostr.Event
 	if err := json.Unmarshal(eventJSON, &event); err != nil {
-		return "", ErrInvalidEvent
+		return nil, ErrInvalidEvent
 	}
 
 	// Validate event
 	if err := v.validateEvent(&event, r); err != nil {
-		return "", err
+		return nil, err
 	}
 	if v.config.RequirePayloadHash {
 		if err := checkPayload(&event, r); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 
+	return &event, nil
+}
+
+// ValidateRequestOnce is ValidateRequest that accepts each event once: the
+// event is recorded in used after every other check passes, and refused if
+// it was recorded before or the record cannot be checked.
+func (v *NIP98Validator) ValidateRequestOnce(r *http.Request, used UsedEvents) (string, error) {
+	event, err := v.validate(r)
+	if err != nil {
+		return "", err
+	}
+	expires := event.CreatedAt.Time().Add(5 * v.config.MaxTimeDrift)
+	ctx, cancel := context.WithTimeout(r.Context(), v.config.UsedEventTimeout)
+	defer cancel()
+	fresh, err := used.MarkNIP98EventUsed(ctx, event.ID, expires)
+	if err != nil {
+		slog.Error("NIP-98 used-event record failed", "error", err)
+		return "", ErrReplayCheck
+	}
+	if !fresh {
+		return "", ErrReplayed
+	}
 	return event.PubKey, nil
 }
 
