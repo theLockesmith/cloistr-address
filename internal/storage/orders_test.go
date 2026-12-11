@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // Real-Postgres tests for address orders (migrations 015 and 016).
@@ -55,5 +56,65 @@ func TestSettleAddressOrder_SpentPartPaymentReturnsTheHeldCredit(t *testing.T) {
 	var held bool
 	if err := s.db.QueryRow(`SELECT credit_held FROM address_orders WHERE order_id = $1`, order).Scan(&held); err != nil || held {
 		t.Errorf("credit_held = (%v, %v), want (false, nil)", held, err)
+	}
+}
+
+// An order whose process stopped after taking the credit and before the
+// invoice was recorded gets its credit back once the invoice would have
+// expired; orders with an invoice, or younger than that, keep theirs.
+func TestReturnAbandonedOrderCredits(t *testing.T) {
+	s, done := testStore(t)
+	defer done()
+	ctx := context.Background()
+	pk := randPubkey(t)
+	defer cleanupOrders(t, s, pk)
+
+	if err := s.AddCredits(ctx, pk, 600, "test", "seed"); err != nil {
+		t.Fatal(err)
+	}
+	open := func(id string, age time.Duration) string {
+		t.Helper()
+		order := id + "-" + pk[:12]
+		if err := s.OpenAddressOrder(ctx, order, pk, id+pk[:8], 100); err != nil {
+			t.Fatalf("OpenAddressOrder %s: %v", id, err)
+		}
+		if _, err := s.db.Exec(`UPDATE address_orders SET created_at = NOW() - make_interval(secs => $2) WHERE order_id = $1`,
+			order, age.Seconds()); err != nil {
+			t.Fatal(err)
+		}
+		return order
+	}
+	abandoned := open("abandoned", 2*time.Hour)
+	_ = open("recent", 10*time.Minute)
+	invoiced := open("invoiced", 2*time.Hour)
+	if err := s.SetOrderInvoice(ctx, invoiced, "inv-"+pk[:12]); err != nil {
+		t.Fatalf("SetOrderInvoice: %v", err)
+	}
+	if got := creditBalance(t, s, pk); got != 300 {
+		t.Fatalf("balance after opening = %d, want 300", got)
+	}
+
+	n, sats, err := s.ReturnAbandonedOrderCredits(ctx, time.Hour)
+	if err != nil || n < 1 || sats < 100 {
+		t.Fatalf("sweep = (%d, %d, %v), want at least this test's order", n, sats, err)
+	}
+	if got := creditBalance(t, s, pk); got != 400 {
+		t.Fatalf("balance after sweep = %d, want 400 (only the abandoned order's 100)", got)
+	}
+	var held bool
+	var outcome string
+	if err := s.db.QueryRow(`SELECT credit_held, outcome FROM address_orders WHERE order_id = $1`, abandoned).Scan(&held, &outcome); err != nil {
+		t.Fatal(err)
+	}
+	if held || outcome != OrderOpen {
+		t.Fatalf("abandoned order: held=%v outcome=%s, want false, open (a late payment can still settle it)", held, outcome)
+	}
+
+	// A second sweep finds nothing more of this test's.
+	if _, _, err := s.ReturnAbandonedOrderCredits(ctx, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := creditBalance(t, s, pk); got != 400 {
+		t.Fatalf("balance after second sweep = %d, want 400", got)
 	}
 }

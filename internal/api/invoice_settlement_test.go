@@ -144,6 +144,13 @@ func (s *shop) ordered() *shop {
 		s.Fatalf("invoice is for %s sats, want 800", got)
 	}
 	s.wantBalance("after ordering", 0)
+	// The invoice is recorded on the order, so the abandoned-order sweep
+	// leaves its credit alone.
+	var recorded int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM address_orders WHERE pubkey = $1 AND invoice_id = $2`,
+		s.buyer, s.pay.last).Scan(&recorded); err != nil || recorded != 1 {
+		s.Fatalf("orders recording invoice %s = (%d, %v), want 1", s.pay.last, recorded, err)
+	}
 	return s
 }
 

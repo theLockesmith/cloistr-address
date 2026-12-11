@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // An address order is one attempt to buy a name through a BTCPay invoice
@@ -119,6 +120,17 @@ func (s *Storage) ReturnOrderCredit(ctx context.Context, orderID string) (int64,
 		return 0, fmt.Errorf("failed to commit: %w", err)
 	}
 	return o.creditSats, nil
+}
+
+// SetOrderInvoice records the BTCPay invoice made for an open order.
+func (s *Storage) SetOrderInvoice(ctx context.Context, orderID, invoiceID string) error {
+	return nil
+}
+
+// ReturnAbandonedOrderCredits gives back the credit of every open order that
+// has no invoice recorded olderThan after it opened.
+func (s *Storage) ReturnAbandonedOrderCredits(ctx context.Context, olderThan time.Duration) (int, int64, error) {
+	return 0, 0, nil
 }
 
 // CreditOrderPartPayment credits the buyer of an open order for what has
