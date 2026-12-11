@@ -106,6 +106,12 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 		return ErrWrongKind
 	}
 
+	// The signature covers the event's content but not its id field, which
+	// is the sender's to write: check it is the event's own, first.
+	if !event.CheckID() {
+		return ErrInvalidID
+	}
+
 	// Verify signature
 	ok, err := event.CheckSignature()
 	if err != nil || !ok {
