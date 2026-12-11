@@ -30,6 +30,7 @@ var (
 	ErrInvalidBase64 = errors.New("invalid base64 encoding")
 	ErrInvalidEvent  = errors.New("invalid event JSON")
 	ErrWrongKind     = errors.New("invalid event kind, expected 27235")
+	ErrInvalidID     = errors.New("event id does not match the event")
 	ErrInvalidSig    = errors.New("invalid signature")
 	ErrExpiredEvent  = errors.New("event timestamp too old or in future")
 	ErrMissingURL    = errors.New("missing 'u' (URL) tag")
