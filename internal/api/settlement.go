@@ -17,6 +17,7 @@ const (
 	MetaUsername         = "username"           // address purchases
 	MetaPubkey           = "pubkey"             // who gets the thing
 	MetaProductID        = "product_id"         // product purchases
+	MetaOrderID          = "order_id"           // address purchases: the address_orders row
 	MetaLightningAddress = "lightning_address"  // optional: auto-configure proxy on registration
 )
 

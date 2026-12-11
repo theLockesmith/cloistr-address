@@ -90,6 +90,7 @@ type WebhookEvent struct {
 	Metadata           map[string]interface{} `json:"metadata,omitempty"`
 	ManuallyMarked     bool                   `json:"manuallyMarked,omitempty"`
 	OverPaid           bool                   `json:"overPaid,omitempty"`
+	AfterExpiration    bool                   `json:"afterExpiration,omitempty"` // InvoicePaymentSettled: paid after the invoice expired
 }
 
 // Invoice status constants
@@ -99,6 +100,9 @@ const (
 	StatusExpired    = "Expired"
 	StatusInvalid    = "Invalid"
 	StatusSettled    = "Settled"
+
+	// AdditionalStatusPaidLate: an expired invoice paid in full afterwards.
+	AdditionalStatusPaidLate = "PaidLate"
 )
 
 // Webhook event types
@@ -109,6 +113,7 @@ const (
 	EventInvoiceExpired         = "InvoiceExpired"
 	EventInvoiceSettled         = "InvoiceSettled"
 	EventInvoiceInvalid         = "InvoiceInvalid"
+	EventInvoicePaymentSettled  = "InvoicePaymentSettled"
 )
 
 // NewClient creates a new BTCPay client

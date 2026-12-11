@@ -828,9 +828,22 @@ func (s *Storage) AtomicRegisterAddress(ctx context.Context, username, domain, p
 	}
 	defer func() { _ = tx.Rollback() }() // ErrTxDone after Commit is expected
 
+	addr, err := registerAddressTx(ctx, tx, username, domain, pubkey, autoAssigned)
+	if err != nil || addr == nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit: %w", err)
+	}
+	return addr, nil
+}
+
+// registerAddressTx is AtomicRegisterAddress inside the caller's transaction,
+// which commits it.
+func registerAddressTx(ctx context.Context, tx *sql.Tx, username, domain, pubkey string, autoAssigned bool) (*Address, error) {
 	// Check availability within transaction
 	var exists bool
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM addresses
 			WHERE username = $1 AND domain = $2 AND active = true
@@ -934,10 +947,6 @@ func (s *Storage) AtomicRegisterAddress(ctx context.Context, username, domain, p
 			slog.Warn("failed to inherit lightning config",
 				"source_id", primaryAddrID, "dest_id", addr.ID, "error", err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit: %w", err)
 	}
 
 	return addr, nil

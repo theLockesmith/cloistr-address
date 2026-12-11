@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -274,25 +276,32 @@ func (h *Handler) createPurchaseInvoice(c *gin.Context) {
 		return
 	}
 
-	// Deduct partial credits now if any
-	if creditsApplied > 0 {
-		err = h.store.DeductCredits(ctx, pubkey, creditsApplied, "purchase_partial", username)
-		if err != nil {
-			slog.Error("failed to deduct partial credits", "pubkey", pubkey, "amount", creditsApplied, "error", err)
-			// Continue anyway - don't fail the invoice creation
-			creditsApplied = 0
-			finalPrice = price
-		}
-	}
-
-	// Check if BTCPay is configured
+	// Check if BTCPay is configured, before any credit is taken.
 	if !h.btcpay.IsConfigured() {
 		slog.Error("BTCPay not configured")
-		// Refund any deducted credits
-		if creditsApplied > 0 {
-			refund(ctx, h, pubkey, creditsApplied, "btcpay_unavailable_refund", username)
-		}
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Payment system unavailable"})
+		return
+	}
+
+	// Open the order, taking the applied credit for it. The order row is how
+	// the webhook gives that credit back if the invoice goes unpaid, and how
+	// it settles the order once however often BTCPay delivers. If the credit
+	// was spent since it was read, the order is for the full price.
+	orderID, err := newOrderID()
+	if err != nil {
+		slog.Error("failed to make order id", "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Service error"})
+		return
+	}
+	err = h.store.OpenAddressOrder(ctx, orderID, pubkey, username, creditsApplied)
+	if errors.Is(err, storage.ErrInsufficientCredits) {
+		creditsApplied = 0
+		finalPrice = price
+		err = h.store.OpenAddressOrder(ctx, orderID, pubkey, username, 0)
+	}
+	if err != nil {
+		slog.Error("failed to open order", "pubkey", pubkey, "username", username, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Service error"})
 		return
 	}
 
@@ -305,6 +314,7 @@ func (h *Handler) createPurchaseInvoice(c *gin.Context) {
 		MetaKind:          KindAddress,
 		MetaUsername:      username,
 		MetaPubkey:        pubkey,
+		MetaOrderID:       orderID,
 		"credits_applied": creditsApplied,
 		"original_price":  price,
 	}
@@ -320,10 +330,10 @@ func (h *Handler) createPurchaseInvoice(c *gin.Context) {
 			"amount", finalPrice,
 			"error", err,
 		)
-		// Refund any deducted credits
-		if creditsApplied > 0 {
-			refund(ctx, h, pubkey, creditsApplied, "invoice_creation_failed_refund", username)
-		}
+		// Give the credit back, even if the buyer has gone: BTCPay may have
+		// made the invoice anyway, and if it is ever paid the webhook settles
+		// the order then.
+		h.returnOrderCredit(context.WithoutCancel(ctx), orderID)
 		// Distinguish "the Lightning backend is having a moment" from "this
 		// request was wrong". The first is transient, retrying genuinely works,
 		// and 500 tells the user nothing they can act on. It is reported as 503
@@ -401,6 +411,29 @@ func (h *Handler) withdrawCredits(c *gin.Context) {
 // logs to reconcile from — and one of them told the user "Credits have been
 // refunded" regardless. The ERROR line carries enough to replay the credit by
 // hand.
+// newOrderID names an address order. It travels in the invoice metadata.
+func newOrderID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return "ord_" + hex.EncodeToString(b), nil
+}
+
+// returnOrderCredit gives an order's credit back. A failure is logged at
+// ERROR: the credit stays with the order, and the invoice's expiry webhook
+// tries again.
+func (h *Handler) returnOrderCredit(ctx context.Context, orderID string) {
+	returned, err := h.store.ReturnOrderCredit(ctx, orderID)
+	if err != nil {
+		slog.Error("failed to return order credit", "order_id", orderID, "error", err)
+		return
+	}
+	if returned > 0 {
+		slog.Info("order credit returned", "order_id", orderID, "amount_sats", returned)
+	}
+}
+
 func refund(ctx context.Context, h *Handler, pubkey string, amount int64, reason, username string) bool {
 	if err := h.store.AddCredits(ctx, pubkey, amount, reason, username); err != nil {
 		slog.Error("REFUND FAILED - credits owed to user",
