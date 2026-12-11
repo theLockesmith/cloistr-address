@@ -1,7 +1,7 @@
-git.aegis-hq.xyz/coldforge/cloistr-common v0.5.0 h1:U8WD3tYYDJc9PQfQSfmkzJV4S+9nUKaR2I7R/ADtYaY=
-git.aegis-hq.xyz/coldforge/cloistr-common v0.5.0/go.mod h1:inkjqkLYNiZerVLP2v3ugm+deuV3Xhhrk8MMJF3NIq4=
-git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.3 h1:HMplYkkE5ScerG3r4HG5eYUOPuxtqOOWBlvoV+udCKI=
-git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.3/go.mod h1:4avYoc9mDGZ9wHsvCOhHH9vPzKucCfuYBtJUSpHTfNk=
+git.aegis-hq.xyz/coldforge/cloistr-common v0.6.3 h1:kUB+UDh6x0xgHzlVKtGd0CFEnT/CkxrYVXj8YBoNHqA=
+git.aegis-hq.xyz/coldforge/cloistr-common v0.6.3/go.mod h1:7W2mVVfSZ67LacSwKWqnxKjCAnnu7TCnTCic84N7R6U=
+git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.5 h1:imSPPbSt1UbcdEw2LrRb86np49/z5dzYjQJNZVg9BaI=
+git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.5/go.mod h1:4avYoc9mDGZ9wHsvCOhHH9vPzKucCfuYBtJUSpHTfNk=
 github.com/DATA-DOG/go-sqlmock v1.5.2 h1:OcvFkGmslmlZibjAjaHm3L//6LiuBgolP7OputlJIzU=
 github.com/DATA-DOG/go-sqlmock v1.5.2/go.mod h1:88MAG/4G7SMwSE3CeA0ZKzrT5CiOU3OJ+JlNzwDqpNU=
 github.com/ImVexed/fasturl v0.0.0-20230304231329-4e41488060f3 h1:ClzzXMDDuUbWfNNZqGeYq4PnYOlwlOVIvSyNaIy0ykg=
