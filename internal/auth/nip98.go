@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -58,7 +59,8 @@ func DefaultNIP98Config() NIP98Config {
 
 // NIP98Validator validates NIP-98 HTTP Auth events
 type NIP98Validator struct {
-	config NIP98Config
+	config  NIP98Config
+	origins map[string]bool // normalized Origins
 }
 
 // NewNIP98Validator creates a new validator
@@ -66,7 +68,23 @@ func NewNIP98Validator(config NIP98Config) *NIP98Validator {
 	if config.MaxTimeDrift == 0 {
 		config.MaxTimeDrift = DefaultMaxTimeDrift
 	}
-	return &NIP98Validator{config: config}
+	origins := make(map[string]bool, len(config.Origins))
+	for _, o := range config.Origins {
+		if o = normalizeOrigin(o); o != "" {
+			origins[o] = true
+		}
+	}
+	return &NIP98Validator{config: config, origins: origins}
+}
+
+// normalizeOrigin returns "scheme://host" in lower case, or "" for anything
+// that is not exactly that.
+func normalizeOrigin(o string) string {
+	u, err := url.Parse(strings.TrimSuffix(strings.TrimSpace(o), "/"))
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
 // ValidateRequest validates a NIP-98 Authorization header
@@ -137,9 +155,8 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 		return ErrMissingURL
 	}
 
-	expectedURL := buildRequestURL(r)
-	if !urlMatches(urlTag, expectedURL) {
-		slog.Debug("URL mismatch", "expected", expectedURL, "got", urlTag)
+	if !v.urlMatches(urlTag, r) {
+		slog.Debug("URL mismatch", "got", urlTag, "path", r.URL.Path)
 		return ErrURLMismatch
 	}
 
@@ -165,44 +182,23 @@ func getTagValue(tags nostr.Tags, name string) string {
 	return ""
 }
 
-// buildRequestURL reconstructs the full request URL for validation
-func buildRequestURL(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
+// urlMatches reports whether the signed URL names this request: its origin
+// is one of the configured origins, and its path and query are the request's.
+// The request's Host and X-Forwarded-* headers are not used: whoever sends
+// the request writes those, so they cannot say which service an event was
+// signed for.
+func (v *NIP98Validator) urlMatches(signed string, r *http.Request) bool {
+	u, err := url.Parse(signed)
+	if err != nil || u.User != nil || u.Fragment != "" {
+		return false
 	}
-	// Check for forwarded protocol (behind reverse proxy/tunnel)
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = proto
+	if !v.origins[normalizeOrigin(u.Scheme+"://"+u.Host)] {
+		return false
 	}
-
-	host := r.Host
-	if fwdHost := r.Header.Get("X-Forwarded-Host"); fwdHost != "" {
-		host = fwdHost
-	}
-
-	// Include query string in URL matching
-	path := r.URL.Path
-	if r.URL.RawQuery != "" {
-		path = path + "?" + r.URL.RawQuery
-	}
-
-	return scheme + "://" + host + path
-}
-
-// urlMatches compares URLs allowing for minor variations
-func urlMatches(a, b string) bool {
-	// Normalize trailing slashes
-	a = strings.TrimSuffix(a, "/")
-	b = strings.TrimSuffix(b, "/")
-
-	// Direct match
-	if a == b {
-		return true
-	}
-
-	// Case-insensitive comparison (hosts can have different cases)
-	return strings.EqualFold(a, b)
+	// Trailing slash and case are forgiven, as before.
+	want := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+	got := strings.TrimSuffix(u.EscapedPath(), "/")
+	return strings.EqualFold(got, want) && u.RawQuery == r.URL.RawQuery
 }
 
 // NIP98Middleware creates Gin middleware for NIP-98 authentication

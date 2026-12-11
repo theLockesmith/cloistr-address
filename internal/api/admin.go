@@ -84,7 +84,7 @@ func (h *Handler) registerAdminRoutes(r *gin.Engine) {
 // adminAuthMiddleware authenticates via NIP-98, binds the body to the signature
 // for mutations, and authorizes the pubkey as a platform admin.
 func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
-	validator := auth.NewNIP98Validator(auth.DefaultNIP98Config())
+	validator := auth.NewNIP98Validator(h.nip98Config())
 	return func(c *gin.Context) {
 		// 1. Core NIP-98 validation (signature, drift, URL, method) -> pubkey.
 		pubkey, err := validator.ValidateRequest(c.Request)
