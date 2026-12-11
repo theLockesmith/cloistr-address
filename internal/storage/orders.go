@@ -28,6 +28,7 @@ const (
 	CreditReasonOrderReturned = "order_credit_returned" // the invoice went unpaid, or the order was credited
 	CreditReasonOrderRetaken  = "order_credit_retaken"  // a late payment arrived after the credit went back
 	CreditReasonOrderShort    = "order_credit_short"    // a late payment, with the credit spent meanwhile
+	CreditReasonOrderPartPaid = "order_part_paid"       // an expired invoice was partly paid
 )
 
 // ErrOrderNotFound is returned for an order id with no row.
@@ -68,17 +69,17 @@ func (s *Storage) OpenAddressOrder(ctx context.Context, orderID, pubkey, usernam
 
 type lockedOrder struct {
 	pubkey, username, outcome string
-	creditSats                int64
+	creditSats, paidCredited  int64
 	creditHeld                bool
 }
 
 func lockOrder(ctx context.Context, tx *sql.Tx, orderID string) (*lockedOrder, error) {
 	o := &lockedOrder{}
 	err := tx.QueryRowContext(ctx, `
-		SELECT pubkey, username, outcome, credit_sats, credit_held
+		SELECT pubkey, username, outcome, credit_sats, credit_held, paid_credited_sats
 		FROM address_orders WHERE order_id = $1
 		FOR UPDATE
-	`, orderID).Scan(&o.pubkey, &o.username, &o.outcome, &o.creditSats, &o.creditHeld)
+	`, orderID).Scan(&o.pubkey, &o.username, &o.outcome, &o.creditSats, &o.creditHeld, &o.paidCredited)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrOrderNotFound
 	}
@@ -120,12 +121,45 @@ func (s *Storage) ReturnOrderCredit(ctx context.Context, orderID string) (int64,
 	return o.creditSats, nil
 }
 
+// CreditOrderPartPayment credits the buyer of an open order for what has
+// been paid towards its expired invoice, paidSats in all so far, less what
+// was credited for it before. It returns what it credited.
+func (s *Storage) CreditOrderPartPayment(ctx context.Context, orderID, invoiceID string, paidSats int64) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }() // ErrTxDone after Commit is expected
+
+	o, err := lockOrder(ctx, tx, orderID)
+	if err != nil {
+		return 0, err
+	}
+	more := paidSats - o.paidCredited
+	if o.outcome != OrderOpen || more <= 0 {
+		return 0, nil
+	}
+	if err := addCreditsTx(ctx, tx, o.pubkey, more, CreditReasonOrderPartPaid, invoiceID); err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE address_orders SET paid_credited_sats = $2, invoice_id = $3, updated_at = NOW() WHERE order_id = $1
+	`, orderID, paidSats, invoiceID); err != nil {
+		return 0, fmt.Errorf("failed to update order: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("failed to commit: %w", err)
+	}
+	return more, nil
+}
+
 // SettleAddressOrder ends an order whose invoice was paid paidSats. The buyer
 // gets the name, with the order's credit staying taken; or, when the name is
 // taken or cannot be registered, the paid sats and the order's credit back as
-// credit. If the credit had gone back (the invoice expired first) it is taken
-// again; if it has been spent since, the name is not given and the paid sats
-// are credited. An order that has already ended changes nothing.
+// credit. Whatever went back to the buyer when the invoice expired (the
+// order's credit, and any part payment) is taken again; if it has been spent
+// since, the name is not given and the rest of the payment is credited. An
+// order that has already ended changes nothing.
 func (s *Storage) SettleAddressOrder(ctx context.Context, orderID, invoiceID, domain string, paidSats int64) (*OrderSettlement, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -142,20 +176,25 @@ func (s *Storage) SettleAddressOrder(ctx context.Context, orderID, invoiceID, do
 	}
 
 	held := o.creditHeld
-	if !held && o.creditSats > 0 {
+	retake := o.paidCredited
+	if !held {
+		retake += o.creditSats
+	}
+	if retake > 0 {
 		// Savepoint: a failed deduction must not abort the transaction.
 		if _, err := tx.ExecContext(ctx, `SAVEPOINT retake`); err != nil {
 			return nil, fmt.Errorf("savepoint: %w", err)
 		}
-		err := deductCreditsTx(ctx, tx, o.pubkey, o.creditSats, CreditReasonOrderRetaken, orderID)
+		err := deductCreditsTx(ctx, tx, o.pubkey, retake, CreditReasonOrderRetaken, orderID)
 		switch {
 		case err == nil:
-			held = true
+			held = o.creditSats > 0
 		case errors.Is(err, ErrInsufficientCredits):
 			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT retake`); err != nil {
 				return nil, fmt.Errorf("rollback to savepoint: %w", err)
 			}
-			return s.creditOrder(ctx, tx, orderID, invoiceID, o, paidSats, false, CreditReasonOrderShort)
+			// The part payment is already credited: credit the rest.
+			return s.creditOrder(ctx, tx, orderID, invoiceID, o, paidSats-o.paidCredited, false, CreditReasonOrderShort)
 		default:
 			return nil, err
 		}
@@ -178,7 +217,7 @@ func (s *Storage) SettleAddressOrder(ctx context.Context, orderID, invoiceID, do
 
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE address_orders
-		SET outcome = 'registered', credit_held = $2, invoice_id = $3, updated_at = NOW()
+		SET outcome = 'registered', credit_held = $2, invoice_id = $3, paid_credited_sats = 0, updated_at = NOW()
 		WHERE order_id = $1
 	`, orderID, held, invoiceID); err != nil {
 		return nil, fmt.Errorf("failed to update order: %w", err)
@@ -207,7 +246,7 @@ func (s *Storage) creditOrder(ctx context.Context, tx *sql.Tx, orderID, invoiceI
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE address_orders
-		SET outcome = 'credited', credit_held = FALSE, invoice_id = $2, updated_at = NOW()
+		SET outcome = 'credited', credit_held = FALSE, invoice_id = $2, paid_credited_sats = 0, updated_at = NOW()
 		WHERE order_id = $1
 	`, orderID, invoiceID); err != nil {
 		return nil, fmt.Errorf("failed to update order: %w", err)

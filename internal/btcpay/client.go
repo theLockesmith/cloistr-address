@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"strings"
@@ -389,4 +390,41 @@ func (c *Client) ParseWebhookEvent(body []byte) (*WebhookEvent, error) {
 		return nil, fmt.Errorf("failed to unmarshal webhook: %w", err)
 	}
 	return &event, nil
+}
+
+// AdditionalStatusPaidPartial: an invoice paid in part.
+const AdditionalStatusPaidPartial = "PaidPartial"
+
+// PaidSats is what has been paid towards an invoice priced in SATS, by all
+// payment methods together. BTCPay gives each method's totalPaid (the
+// invoice's total, in that method's currency) and its rate to the invoice's
+// currency; the largest product is taken, rounded down.
+func (c *Client) PaidSats(ctx context.Context, invoiceID string) (int64, error) {
+	methods, err := c.GetInvoicePaymentMethods(ctx, invoiceID)
+	if err != nil {
+		return 0, err
+	}
+	var paid int64
+	for _, m := range methods {
+		total, ok := new(big.Rat).SetString(m.TotalPaid)
+		if !ok {
+			return 0, fmt.Errorf("payment method %s: totalPaid %q", m.PaymentMethod, m.TotalPaid)
+		}
+		if total.Sign() == 0 {
+			continue
+		}
+		rate, ok := new(big.Rat).SetString(m.Rate)
+		if !ok || rate.Sign() <= 0 {
+			return 0, fmt.Errorf("payment method %s: rate %q", m.PaymentMethod, m.Rate)
+		}
+		sats := new(big.Rat).Mul(total, rate)
+		n := new(big.Int).Quo(sats.Num(), sats.Denom())
+		if !n.IsInt64() {
+			return 0, fmt.Errorf("payment method %s: %s sats", m.PaymentMethod, n)
+		}
+		if n.Int64() > paid {
+			paid = n.Int64()
+		}
+	}
+	return paid, nil
 }

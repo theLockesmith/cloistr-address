@@ -35,6 +35,7 @@ const (
 type fakeInvoice struct {
 	amount                   json.Number
 	status, additionalStatus string
+	paidBTC                  string // total paid so far, as BTCPay reports it
 	metadata                 map[string]any
 }
 
@@ -67,7 +68,16 @@ func (f *invoiceServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasSuffix(r.URL.Path, "/payment-methods") {
-		_, _ = w.Write([]byte("[]"))
+		id := strings.TrimSuffix(r.URL.Path, "/payment-methods")
+		inv := f.invoices[id[strings.LastIndex(id, "/")+1:]]
+		if inv == nil || inv.paidBTC == "" {
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{"paymentMethod": "BTC-CHAIN", "totalPaid": inv.paidBTC, "rate": "100000000.0"},
+			{"paymentMethod": "BTC-LightningNetwork", "totalPaid": inv.paidBTC, "rate": "100000000.0"},
+		})
 		return
 	}
 	inv := f.invoices[r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]]
@@ -354,4 +364,71 @@ func TestTopUp_SettledInvoiceGrantsOnce(t *testing.T) {
 			}
 		})
 	}
+}
+
+// partlyPaid leaves the invoice expired with sats of it paid on chain.
+func (s *shop) partlyPaid(sats string) *shop {
+	inv := s.pay.invoices[s.pay.last]
+	inv.status, inv.additionalStatus, inv.paidBTC = "Expired", "PaidPartial", sats
+	return s
+}
+
+func (s *shop) paidAfterExpiry() int {
+	return s.deliverEvent(map[string]any{"type": btcpay.EventInvoicePaymentSettled, "afterExpiration": true})
+}
+
+func TestInvoice_PartPaymentIsCreditedOnExpiry(t *testing.T) {
+	s := newShop(t).ordered().partlyPaid("0.000003")
+	s.mustDeliver(btcpay.EventInvoiceExpired)
+	s.wantBalance("after expiry", partCredit+300)
+	s.mustDeliver(btcpay.EventInvoiceExpired, btcpay.EventInvoiceInvalid)
+	s.wantBalance("after repeats", partCredit+300)
+
+	s.partlyPaid("0.000005") // more arrives, still short
+	if code := s.paidAfterExpiry(); code != http.StatusOK {
+		t.Fatalf("payment = %d", code)
+	}
+	s.mustDeliver(btcpay.EventInvoiceExpired)
+	s.wantBalance("after a second part", partCredit+500)
+	s.wantOwner("")
+}
+
+func TestInvoice_PartPaymentThenTheRest(t *testing.T) {
+	paidInFull := func(s *shop) {
+		s.Helper()
+		s.pay.invoices[s.pay.last].additionalStatus = "PaidLate"
+		s.pay.invoices[s.pay.last].paidBTC = "0.000008"
+		if code := s.paidAfterExpiry(); code != http.StatusOK {
+			s.Fatalf("payment = %d", code)
+		}
+	}
+	t.Run("the name is given", func(t *testing.T) {
+		s := newShop(t).ordered().partlyPaid("0.000005")
+		s.mustDeliver(btcpay.EventInvoiceExpired)
+		paidInFull(s)
+		s.wantOwner(s.buyer)
+		s.wantBalance("after paying the rest", 0)
+		s.mustDeliver(btcpay.EventInvoiceSettled, btcpay.EventInvoiceExpired)
+		s.wantBalance("after repeats", 0)
+	})
+	t.Run("the name was taken", func(t *testing.T) {
+		s := newShop(t).ordered().partlyPaid("0.000005")
+		winner := randHex(t, 32)
+		mustExec(t, s.db, `INSERT INTO users (pubkey) VALUES ($1)`, winner)
+		s.register(s.name, winner)
+		s.mustDeliver(btcpay.EventInvoiceExpired)
+		paidInFull(s)
+		s.wantOwner(winner)
+		s.wantBalance("after paying the rest", paidSats+partCredit)
+	})
+	t.Run("the credit was spent meanwhile", func(t *testing.T) {
+		s := newShop(t).ordered().partlyPaid("0.000003")
+		s.mustDeliver(btcpay.EventInvoiceExpired)
+		if err := s.h.store.DeductCredits(context.Background(), s.buyer, partCredit+300, "test", "spent"); err != nil {
+			t.Fatal(err)
+		}
+		paidInFull(s)
+		s.wantOwner("")
+		s.wantBalance("after paying the rest", paidSats-300)
+	})
 }

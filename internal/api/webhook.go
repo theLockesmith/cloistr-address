@@ -59,7 +59,7 @@ func (h *Handler) handleBTCPayWebhook(c *gin.Context) {
 			c.JSON(http.StatusOK, gin.H{"status": "ignored", "type": event.Type})
 			return
 		}
-		h.handleUnpaidOrder(c, event.InvoiceID, orderID)
+		h.handleUnpaidOrder(c, event, orderID)
 		return
 	case btcpay.EventInvoicePaymentSettled:
 		if orderID == "" || !event.AfterExpiration {
@@ -138,7 +138,13 @@ func (h *Handler) handleBTCPayWebhook(c *gin.Context) {
 
 	if event.Type == btcpay.EventInvoicePaymentSettled &&
 		(invoice.Status != btcpay.StatusExpired || invoice.AdditionalStatus != btcpay.AdditionalStatusPaidLate) {
-		// A payment after expiry that does not yet cover the invoice.
+		// A payment after expiry that does not yet cover the invoice: credit
+		// it, as on expiry.
+		if invoice.Status == btcpay.StatusExpired && invoice.AdditionalStatus == btcpay.AdditionalStatusPaidPartial {
+			if !h.creditPartPayment(c, event.InvoiceID, orderID) {
+				return
+			}
+		}
 		c.JSON(http.StatusOK, gin.H{"status": "ignored", "message": "Invoice not fully paid"})
 		return
 	}
@@ -227,8 +233,10 @@ func metadataKeys(meta map[string]any) []string {
 }
 
 // handleUnpaidOrder gives an order's credit back when its invoice expired or
-// is invalid. The order stays open for a late payment.
-func (h *Handler) handleUnpaidOrder(c *gin.Context, invoiceID, orderID string) {
+// is invalid, and credits whatever was paid towards an invoice that expired
+// partly paid. The order stays open for a late payment.
+func (h *Handler) handleUnpaidOrder(c *gin.Context, event *btcpay.WebhookEvent, orderID string) {
+	invoiceID := event.InvoiceID
 	returned, err := h.store.ReturnOrderCredit(c.Request.Context(), orderID)
 	if errors.Is(err, storage.ErrOrderNotFound) {
 		slog.Error("webhook names an unknown order", "invoice_id", invoiceID, "order_id", orderID)
@@ -243,6 +251,19 @@ func (h *Handler) handleUnpaidOrder(c *gin.Context, invoiceID, orderID string) {
 	}
 	if returned > 0 {
 		slog.Info("order credit returned", "invoice_id", invoiceID, "order_id", orderID, "amount_sats", returned)
+	}
+	// After the credit, so a BTCPay outage does not hold it back; a
+	// redelivery returns nothing twice.
+	if event.Type == btcpay.EventInvoiceExpired {
+		invoice, err := h.btcpay.GetInvoice(c.Request.Context(), invoiceID)
+		if err != nil {
+			slog.Error("failed to get invoice details", "invoice_id", invoiceID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Invoice lookup failed"})
+			return
+		}
+		if invoice.AdditionalStatus == btcpay.AdditionalStatusPaidPartial && !h.creditPartPayment(c, invoiceID, orderID) {
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "credit_returned", "credited": returned})
 }
@@ -282,4 +303,29 @@ func (h *Handler) settleOrder(c *gin.Context, event *btcpay.WebhookEvent, orderI
 		"username": username,
 		"address":  username + "@" + h.cfg.Domain,
 	})
+}
+
+// creditPartPayment credits what has been paid towards an expired order's
+// invoice. On failure it answers 500, so BTCPay redelivers, and returns false.
+func (h *Handler) creditPartPayment(c *gin.Context, invoiceID, orderID string) bool {
+	ctx := c.Request.Context()
+	paid, err := h.btcpay.PaidSats(ctx, invoiceID)
+	if err == nil {
+		var credited int64
+		credited, err = h.store.CreditOrderPartPayment(ctx, orderID, invoiceID, paid)
+		if err == nil {
+			if credited > 0 {
+				slog.Info("part payment credited", "invoice_id", invoiceID, "order_id", orderID, "amount_sats", credited)
+			}
+			return true
+		}
+	}
+	if errors.Is(err, storage.ErrOrderNotFound) {
+		slog.Error("webhook names an unknown order", "invoice_id", invoiceID, "order_id", orderID)
+		c.JSON(http.StatusOK, gin.H{"status": "error", "message": "Unknown order"})
+		return false
+	}
+	slog.Error("failed to credit part payment", "invoice_id", invoiceID, "order_id", orderID, "error", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Part payment credit failed"})
+	return false
 }
