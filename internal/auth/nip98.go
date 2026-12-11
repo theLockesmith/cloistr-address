@@ -30,6 +30,7 @@ var (
 	ErrInvalidBase64 = errors.New("invalid base64 encoding")
 	ErrInvalidEvent  = errors.New("invalid event JSON")
 	ErrWrongKind     = errors.New("invalid event kind, expected 27235")
+	ErrInvalidID     = errors.New("event id does not match the event")
 	ErrInvalidSig    = errors.New("invalid signature")
 	ErrExpiredEvent  = errors.New("event timestamp too old or in future")
 	ErrMissingURL    = errors.New("missing 'u' (URL) tag")
@@ -103,6 +104,12 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 	// Check kind (must be 27235)
 	if event.Kind != NIP98Kind {
 		return ErrWrongKind
+	}
+
+	// The signature covers the event's content but not its id field, which
+	// is the sender's to write: check it is the event's own, first.
+	if !event.CheckID() {
+		return ErrInvalidID
 	}
 
 	// Verify signature
