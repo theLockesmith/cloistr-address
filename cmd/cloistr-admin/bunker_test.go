@@ -222,7 +222,7 @@ func nip98Server(t *testing.T) (*httptest.Server, func() []seenRequest) {
 	t.Helper()
 	var mu sync.Mutex
 	var seen []seenRequest
-	v := auth.NewNIP98Validator(auth.DefaultNIP98Config())
+	var v *auth.NIP98Validator // set once the server has its URL
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -240,6 +240,9 @@ func nip98Server(t *testing.T) (*httptest.Server, func() []seenRequest) {
 		mu.Unlock()
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
+	cfg := auth.DefaultNIP98Config()
+	cfg.Origins = []string{srv.URL}
+	v = auth.NewNIP98Validator(cfg)
 	t.Cleanup(srv.Close)
 	return srv, func() []seenRequest {
 		mu.Lock()
@@ -452,7 +455,11 @@ func realAdminAPI(t *testing.T) (*httptest.Server, *sql.DB) {
 		t.Fatalf("ping db: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	srv := httptest.NewServer(api.NewHandler(&config.Config{Domain: "cloistr.xyz"}, storage.NewWithDB(db)).Router())
+	// The CLI signs the test server's own URL, so that is the origin to allow.
+	srv := httptest.NewUnstartedServer(nil)
+	cfg := &config.Config{Domain: "cloistr.xyz", NIP98Origins: []string{"http://" + srv.Listener.Addr().String()}}
+	srv.Config.Handler = api.NewHandler(cfg, storage.NewWithDB(db)).Router()
+	srv.Start()
 	t.Cleanup(srv.Close)
 	return srv, db
 }

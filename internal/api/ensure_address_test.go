@@ -73,7 +73,7 @@ func TestFirstAddressesMe_ReturnsTheAddress(t *testing.T) {
 	pk, _ := nostr.GetPublicKey(sk)
 	cleanupEnsurePubkey(t, db, pk)
 
-	const u = "http://example.com/api/v1/addresses/me"
+	const u = "https://me.cloistr.xyz/api/v1/addresses/me"
 	req := httptest.NewRequest("GET", u, nil)
 	req.Header.Set("Authorization", signLikeCLI(t, sk, "GET", u, nil))
 	w := httptest.NewRecorder()

@@ -109,7 +109,7 @@ func (h *Handler) Router() *gin.Engine {
 
 	// One validator, shared by the required-auth middleware below and the
 	// OPTIONAL one on the availability check.
-	nip98Validator := auth.NewNIP98Validator(auth.DefaultNIP98Config())
+	nip98Validator := auth.NewNIP98Validator(h.nip98Config())
 
 	// Public API endpoints
 	api := r.Group("/api/v1")
@@ -197,6 +197,16 @@ func (h *Handler) Router() *gin.Engine {
 	h.registerAdminRoutes(r)
 
 	return r
+}
+
+// nip98Config is the NIP-98 validation for this service's own origins.
+func (h *Handler) nip98Config() auth.NIP98Config {
+	cfg := auth.DefaultNIP98Config()
+	cfg.Origins = h.cfg.NIP98Origins
+	if len(cfg.Origins) == 0 {
+		cfg.Origins = config.DefaultNIP98Origins(h.cfg.Domain)
+	}
+	return cfg
 }
 
 // nip98AuthMiddleware authenticates the request via NIP-98 and auto-provisions the

@@ -38,7 +38,7 @@ func TestNIP98SignVerifyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const fullURL = "http://example.com/admin/v1/addresses/grant"
+	const fullURL = "https://me.cloistr.xyz/admin/v1/addresses/grant"
 	body := []byte(`{"pubkey":"` + strings.Repeat("a", 64) + `","username":"chuck"}`)
 	header := signLikeCLI(t, sk, "POST", fullURL, body)
 
@@ -46,7 +46,7 @@ func TestNIP98SignVerifyRoundTrip(t *testing.T) {
 	req.Header.Set("Authorization", header)
 
 	// Server-side: validator recovers the pubkey.
-	validator := auth.NewNIP98Validator(auth.DefaultNIP98Config())
+	validator := auth.NewNIP98Validator(adminTestNIP98Config())
 	got, err := validator.ValidateRequest(req)
 	if err != nil {
 		t.Fatalf("ValidateRequest: %v", err)
@@ -69,7 +69,7 @@ func TestNIP98SignVerifyRoundTrip(t *testing.T) {
 
 func TestNIP98BodyTamperDetected(t *testing.T) {
 	sk := nostr.GeneratePrivateKey()
-	const fullURL = "http://example.com/admin/v1/addresses/grant"
+	const fullURL = "https://me.cloistr.xyz/admin/v1/addresses/grant"
 	orig := []byte(`{"username":"chuck"}`)
 	header := signLikeCLI(t, sk, "POST", fullURL, orig)
 
@@ -87,4 +87,10 @@ func TestNIP98BodyTamperDetected(t *testing.T) {
 	if strings.EqualFold(want, hex.EncodeToString(sum[:])) {
 		t.Fatal("tampered body should NOT match signed payload hash")
 	}
+}
+
+func adminTestNIP98Config() auth.NIP98Config {
+	cfg := auth.DefaultNIP98Config()
+	cfg.Origins = []string{"https://me.cloistr.xyz"}
+	return cfg
 }
