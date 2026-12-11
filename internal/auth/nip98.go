@@ -1,9 +1,14 @@
 package auth
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -118,6 +123,11 @@ func (v *NIP98Validator) ValidateRequest(r *http.Request) (string, error) {
 	if err := v.validateEvent(&event, r); err != nil {
 		return "", err
 	}
+	if v.config.RequirePayloadHash {
+		if err := checkPayload(&event, r); err != nil {
+			return "", err
+		}
+	}
 
 	return event.PubKey, nil
 }
@@ -171,6 +181,43 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 		return ErrMethodMismatch
 	}
 
+	return nil
+}
+
+// BodyBearing reports whether a request with method carries a body that
+// must be signed.
+func BodyBearing(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+// checkPayload requires a body sent with POST, PUT or PATCH to be the one
+// signed in the payload tag (SHA-256, hex). It reads the body and puts it
+// back for the handler.
+func checkPayload(event *nostr.Event, r *http.Request) error {
+	if !BodyBearing(r.Method) || r.Body == nil {
+		return nil
+	}
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return fmt.Errorf("read body: %w", err)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if len(body) == 0 {
+		return nil
+	}
+	want := getTagValue(event.Tags, "payload")
+	if want == "" {
+		return ErrMissingPayload
+	}
+	sum := sha256.Sum256(body)
+	if !strings.EqualFold(want, hex.EncodeToString(sum[:])) {
+		return ErrPayloadMismatch
+	}
 	return nil
 }
 

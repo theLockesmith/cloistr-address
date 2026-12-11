@@ -202,6 +202,7 @@ func (h *Handler) Router() *gin.Engine {
 // nip98Config is the NIP-98 validation for this service's own origins.
 func (h *Handler) nip98Config() auth.NIP98Config {
 	cfg := auth.DefaultNIP98Config()
+	cfg.RequirePayloadHash = true
 	cfg.Origins = h.cfg.NIP98Origins
 	if len(cfg.Origins) == 0 {
 		cfg.Origins = config.DefaultNIP98Origins(h.cfg.Domain)
