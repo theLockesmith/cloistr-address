@@ -43,6 +43,7 @@ var (
 	ErrURLMismatch   = errors.New("URL mismatch")
 	ErrMissingMethod = errors.New("missing 'method' tag")
 	ErrMethodMismatch = errors.New("method mismatch")
+	ErrBodyTooLarge    = errors.New("request body too large")
 	ErrMissingPayload  = errors.New("signed request missing payload tag for body")
 	ErrPayloadMismatch = errors.New("body does not match signed payload hash")
 )
@@ -195,6 +196,10 @@ func BodyBearing(method string) bool {
 	}
 }
 
+// MaxSignedBody is the largest POST, PUT or PATCH body read to check it
+// against the payload tag: any key can sign, so the read must be bounded.
+const MaxSignedBody = 1 << 20
+
 // checkPayload requires a body sent with POST, PUT or PATCH to be the one
 // signed in the payload tag (SHA-256, hex). It reads the body and puts it
 // back for the handler.
@@ -202,8 +207,12 @@ func checkPayload(event *nostr.Event, r *http.Request) error {
 	if !BodyBearing(r.Method) || r.Body == nil {
 		return nil
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxSignedBody))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return ErrBodyTooLarge
+		}
 		return fmt.Errorf("read body: %w", err)
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))

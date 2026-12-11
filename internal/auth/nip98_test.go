@@ -240,3 +240,16 @@ func TestValidateRequest_NoBodyNeedsNoPayload(t *testing.T) {
 		}
 	}
 }
+
+// The body is read to check it, and any key can sign a request: the read
+// stops at MaxSignedBody.
+func TestValidateRequest_BodyIsReadUpToALimit(t *testing.T) {
+	atLimit := strings.Repeat("a", MaxSignedBody)
+	if _, err := requiringPayload().ValidateRequest(bodyRequest(t, "POST", atLimit, payloadOf(atLimit))); err != nil {
+		t.Fatalf("1 MiB body: %v", err)
+	}
+	over := atLimit + "a"
+	if _, err := requiringPayload().ValidateRequest(bodyRequest(t, "POST", over, payloadOf(over))); !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatalf("1 MiB + 1 body: err = %v, want ErrBodyTooLarge", err)
+	}
+}
