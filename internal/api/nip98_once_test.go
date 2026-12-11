@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/nbd-wtf/go-nostr"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/storage"
 )
@@ -42,8 +43,8 @@ func signedGet(t *testing.T, path string) string {
 	return "Nostr " + base64.StdEncoding.EncodeToString(raw)
 }
 
-// A signed-in route accepts a header once; the optional check on the
-// availability route does not record it, so reusing a header there still
+// A signed-in route accepts a header once; the optional middleware does not
+// record it, so reusing a header there still
 // identifies the caller instead of turning them anonymous.
 func TestNIP98_SignedInRoutesAcceptAHeaderOnce(t *testing.T) {
 	r := onceHandler(t).Router()
@@ -63,10 +64,21 @@ func TestNIP98_SignedInRoutesAcceptAHeaderOnce(t *testing.T) {
 		t.Fatalf("second use = %d, want 401", code)
 	}
 
-	check := signedGet(t, "/api/v1/addresses/check/someone")
+	// The optional middleware, on a route of its own: the availability route
+	// behind it needs the pricing schema, which says nothing about recording.
+	h := onceHandler(t)
+	opt := gin.New()
+	opt.GET("/api/v1/whoami", h.optionalNIP98Middleware(auth.NewNIP98Validator(h.nip98Config())), func(c *gin.Context) {
+		c.String(200, auth.GetPubkey(c))
+	})
+	header = signedGet(t, "/api/v1/whoami")
 	for i := 0; i < 2; i++ {
-		if code := get("/api/v1/addresses/check/someone", check); code != 200 {
-			t.Fatalf("availability check %d = %d, want 200", i+1, code)
+		req := httptest.NewRequest("GET", "/api/v1/whoami", nil)
+		req.Header.Set("Authorization", header)
+		w := httptest.NewRecorder()
+		opt.ServeHTTP(w, req)
+		if w.Code != 200 || len(w.Body.String()) != 64 {
+			t.Fatalf("optional use %d = %d %q, want the caller's pubkey", i+1, w.Code, w.Body.String())
 		}
 	}
 }

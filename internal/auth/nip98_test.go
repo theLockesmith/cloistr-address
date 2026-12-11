@@ -325,3 +325,27 @@ func TestValidateRequestOnce_RefusesWhenTheRecordFails(t *testing.T) {
 		t.Fatalf("err = %v, want ErrReplayCheck", err)
 	}
 }
+
+type stuckEvents struct{}
+
+func (stuckEvents) MarkNIP98EventUsed(ctx context.Context, _ string, _ time.Time) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+// A record that does not answer refuses the request once the timeout passes.
+func TestValidateRequestOnce_RecordIsBoundedInTime(t *testing.T) {
+	cfg := DefaultNIP98Config()
+	cfg.Origins = []string{testOrigin}
+	cfg.UsedEventTimeout = 50 * time.Millisecond
+	r := httptest.NewRequest("GET", inside+testPath, nil)
+	r.Header.Set("Authorization", signedHeader(t, nil))
+	start := time.Now()
+	_, err := NewNIP98Validator(cfg).ValidateRequestOnce(r, stuckEvents{})
+	if !errors.Is(err, ErrReplayCheck) || time.Since(start) > 2*time.Second {
+		t.Fatalf("err = %v after %s, want ErrReplayCheck within the timeout", err, time.Since(start))
+	}
+	if got := NewNIP98Validator(DefaultNIP98Config()).config.UsedEventTimeout; got != 5*time.Second {
+		t.Errorf("default timeout = %s, want 5s", got)
+	}
+}

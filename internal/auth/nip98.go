@@ -27,6 +27,9 @@ const (
 	// DefaultMaxTimeDrift is the maximum allowed timestamp drift (60 seconds per NIP-98 spec)
 	DefaultMaxTimeDrift = 60 * time.Second
 
+	// DefaultUsedEventTimeout bounds recording a used event (as cloistr-relay).
+	DefaultUsedEventTimeout = 5 * time.Second
+
 	// PubkeyContextKey is the context key for the authenticated pubkey
 	PubkeyContextKey = "auth_pubkey"
 )
@@ -62,6 +65,9 @@ type UsedEvents interface {
 type NIP98Config struct {
 	MaxTimeDrift       time.Duration
 	RequirePayloadHash bool
+	// UsedEventTimeout bounds recording a used event; past it the request
+	// is refused. Default DefaultUsedEventTimeout.
+	UsedEventTimeout time.Duration
 	// Origins are the scheme://host values a signed URL may name, such as
 	// https://me.cloistr.xyz. A URL with any other origin is refused.
 	Origins []string
@@ -85,6 +91,9 @@ type NIP98Validator struct {
 func NewNIP98Validator(config NIP98Config) *NIP98Validator {
 	if config.MaxTimeDrift == 0 {
 		config.MaxTimeDrift = DefaultMaxTimeDrift
+	}
+	if config.UsedEventTimeout == 0 {
+		config.UsedEventTimeout = DefaultUsedEventTimeout
 	}
 	origins := make(map[string]bool, len(config.Origins))
 	for _, o := range config.Origins {
@@ -161,7 +170,9 @@ func (v *NIP98Validator) ValidateRequestOnce(r *http.Request, used UsedEvents) (
 		return "", err
 	}
 	expires := event.CreatedAt.Time().Add(5 * v.config.MaxTimeDrift)
-	fresh, err := used.MarkNIP98EventUsed(r.Context(), event.ID, expires)
+	ctx, cancel := context.WithTimeout(r.Context(), v.config.UsedEventTimeout)
+	defer cancel()
+	fresh, err := used.MarkNIP98EventUsed(ctx, event.ID, expires)
 	if err != nil {
 		slog.Error("NIP-98 used-event record failed", "error", err)
 		return "", ErrReplayCheck
