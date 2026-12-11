@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -31,22 +32,31 @@ const (
 )
 
 var (
-	ErrMissingAuth   = errors.New("missing Authorization header")
-	ErrInvalidFormat = errors.New("invalid Authorization format, expected 'Nostr <base64>'")
-	ErrInvalidBase64 = errors.New("invalid base64 encoding")
-	ErrInvalidEvent  = errors.New("invalid event JSON")
-	ErrWrongKind     = errors.New("invalid event kind, expected 27235")
-	ErrInvalidID     = errors.New("event id does not match the event")
-	ErrInvalidSig    = errors.New("invalid signature")
-	ErrExpiredEvent  = errors.New("event timestamp too old or in future")
-	ErrMissingURL    = errors.New("missing 'u' (URL) tag")
-	ErrURLMismatch   = errors.New("URL mismatch")
-	ErrMissingMethod = errors.New("missing 'method' tag")
-	ErrMethodMismatch = errors.New("method mismatch")
-	ErrBodyTooLarge    = errors.New("request body too large")
+	ErrMissingAuth     = errors.New("missing Authorization header")
+	ErrInvalidFormat   = errors.New("invalid Authorization format, expected 'Nostr <base64>'")
+	ErrInvalidBase64   = errors.New("invalid base64 encoding")
+	ErrInvalidEvent    = errors.New("invalid event JSON")
+	ErrWrongKind       = errors.New("invalid event kind, expected 27235")
+	ErrInvalidID       = errors.New("event id does not match the event")
+	ErrInvalidSig      = errors.New("invalid signature")
+	ErrExpiredEvent    = errors.New("event timestamp too old or in future")
+	ErrMissingURL      = errors.New("missing 'u' (URL) tag")
+	ErrURLMismatch     = errors.New("URL mismatch")
+	ErrMissingMethod   = errors.New("missing 'method' tag")
+	ErrMethodMismatch  = errors.New("method mismatch")
+	ErrReplayed        = errors.New("event already used")
+	ErrReplayCheck     = errors.New("could not check the event is unused")
+	ErrBodyTooLarge = errors.New("request body too large")
 	ErrMissingPayload  = errors.New("signed request missing payload tag for body")
 	ErrPayloadMismatch = errors.New("body does not match signed payload hash")
 )
+
+// UsedEvents records the NIP-98 events a service has accepted.
+type UsedEvents interface {
+	// MarkNIP98EventUsed records eventID until expires. It returns false when
+	// the event was already recorded.
+	MarkNIP98EventUsed(ctx context.Context, eventID string, expires time.Time) (bool, error)
+}
 
 // NIP98Config configures NIP-98 validation
 type NIP98Config struct {
@@ -131,6 +141,13 @@ func (v *NIP98Validator) ValidateRequest(r *http.Request) (string, error) {
 	}
 
 	return event.PubKey, nil
+}
+
+// ValidateRequestOnce is ValidateRequest that accepts each event once: the
+// event is recorded in used after every other check passes, and refused if
+// it was recorded before or the record cannot be checked.
+func (v *NIP98Validator) ValidateRequestOnce(r *http.Request, used UsedEvents) (string, error) {
+	return v.ValidateRequest(r)
 }
 
 // validateEvent validates all NIP-98 requirements

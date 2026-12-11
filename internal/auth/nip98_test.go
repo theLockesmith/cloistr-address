@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -251,5 +253,75 @@ func TestValidateRequest_BodyIsReadUpToALimit(t *testing.T) {
 	over := atLimit + "a"
 	if _, err := requiringPayload().ValidateRequest(bodyRequest(t, "POST", over, payloadOf(over))); !errors.Is(err, ErrBodyTooLarge) {
 		t.Fatalf("1 MiB + 1 body: err = %v, want ErrBodyTooLarge", err)
+	}
+}
+
+type usedEvents struct {
+	ids     map[string]time.Time
+	err     error
+	callers int
+}
+
+func (u *usedEvents) MarkNIP98EventUsed(_ context.Context, id string, expires time.Time) (bool, error) {
+	u.callers++
+	if u.err != nil {
+		return false, u.err
+	}
+	if _, ok := u.ids[id]; ok {
+		return false, nil
+	}
+	u.ids[id] = expires
+	return true, nil
+}
+
+func validateOnce(target, header string, used UsedEvents) error {
+	r := httptest.NewRequest("GET", target, nil)
+	r.Header.Set("Authorization", header)
+	_, err := testValidator().ValidateRequestOnce(r, used)
+	return err
+}
+
+func TestValidateRequestOnce_AcceptsAnEventOnce(t *testing.T) {
+	used := &usedEvents{ids: map[string]time.Time{}}
+	var createdAt nostr.Timestamp
+	header := signedHeader(t, func(ev *nostr.Event) { createdAt = ev.CreatedAt })
+	if err := validateOnce(inside+testPath, header, used); err != nil {
+		t.Fatalf("first use: %v", err)
+	}
+	if err := validateOnce(inside+testPath, header, used); !errors.Is(err, ErrReplayed) {
+		t.Fatalf("second use: err = %v, want ErrReplayed", err)
+	}
+	for _, expires := range used.ids {
+		if want := createdAt.Time().Add(5 * DefaultMaxTimeDrift); !expires.Equal(want) {
+			t.Errorf("kept until %s, want %s (created_at + 5x the window)", expires, want)
+		}
+	}
+	// Another header for the same request is another event.
+	if err := validateOnce(inside+testPath, signedHeader(t, nil), used); err != nil {
+		t.Fatalf("a second header: %v", err)
+	}
+}
+
+// Only an event that passed every other check is recorded, so a header sent
+// to the wrong URL first can still be used where it was meant for.
+func TestValidateRequestOnce_RecordsOnlyAValidEvent(t *testing.T) {
+	used := &usedEvents{ids: map[string]time.Time{}}
+	header := signedHeader(t, nil)
+	if err := validateOnce(inside+"/api/v1/credits", header, used); !errors.Is(err, ErrURLMismatch) {
+		t.Fatalf("wrong URL: err = %v", err)
+	}
+	if used.callers != 0 {
+		t.Fatalf("recorded an event that failed validation")
+	}
+	if err := validateOnce(inside+testPath, header, used); err != nil {
+		t.Fatalf("right URL: %v", err)
+	}
+}
+
+// If the record cannot be checked, the request is refused.
+func TestValidateRequestOnce_RefusesWhenTheRecordFails(t *testing.T) {
+	used := &usedEvents{ids: map[string]time.Time{}, err: errors.New("database down")}
+	if err := validateOnce(inside+testPath, signedHeader(t, nil), used); !errors.Is(err, ErrReplayCheck) {
+		t.Fatalf("err = %v, want ErrReplayCheck", err)
 	}
 }
