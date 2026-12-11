@@ -340,10 +340,20 @@ func TestValidateRequestOnce_RecordIsBoundedInTime(t *testing.T) {
 	cfg.UsedEventTimeout = 50 * time.Millisecond
 	r := httptest.NewRequest("GET", inside+testPath, nil)
 	r.Header.Set("Authorization", signedHeader(t, nil))
-	start := time.Now()
-	_, err := NewNIP98Validator(cfg).ValidateRequestOnce(r, stuckEvents{})
-	if !errors.Is(err, ErrReplayCheck) || time.Since(start) > 2*time.Second {
-		t.Fatalf("err = %v after %s, want ErrReplayCheck within the timeout", err, time.Since(start))
+	// The call runs in its own goroutine with a 2 s deadline of the test's
+	// own, so a missing timeout fails here quickly instead of hanging go test.
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewNIP98Validator(cfg).ValidateRequestOnce(r, stuckEvents{})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrReplayCheck) {
+			t.Fatalf("err = %v, want ErrReplayCheck", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the record check did not give up within 2s: no timeout applied")
 	}
 	if got := NewNIP98Validator(DefaultNIP98Config()).config.UsedEventTimeout; got != 5*time.Second {
 		t.Errorf("default timeout = %s, want 5s", got)
