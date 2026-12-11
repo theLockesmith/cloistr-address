@@ -1,11 +1,18 @@
 package auth
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,28 +27,50 @@ const (
 	// DefaultMaxTimeDrift is the maximum allowed timestamp drift (60 seconds per NIP-98 spec)
 	DefaultMaxTimeDrift = 60 * time.Second
 
+	// DefaultUsedEventTimeout bounds recording a used event (as cloistr-relay).
+	DefaultUsedEventTimeout = 5 * time.Second
+
 	// PubkeyContextKey is the context key for the authenticated pubkey
 	PubkeyContextKey = "auth_pubkey"
 )
 
 var (
-	ErrMissingAuth   = errors.New("missing Authorization header")
-	ErrInvalidFormat = errors.New("invalid Authorization format, expected 'Nostr <base64>'")
-	ErrInvalidBase64 = errors.New("invalid base64 encoding")
-	ErrInvalidEvent  = errors.New("invalid event JSON")
-	ErrWrongKind     = errors.New("invalid event kind, expected 27235")
-	ErrInvalidSig    = errors.New("invalid signature")
-	ErrExpiredEvent  = errors.New("event timestamp too old or in future")
-	ErrMissingURL    = errors.New("missing 'u' (URL) tag")
-	ErrURLMismatch   = errors.New("URL mismatch")
-	ErrMissingMethod = errors.New("missing 'method' tag")
-	ErrMethodMismatch = errors.New("method mismatch")
+	ErrMissingAuth     = errors.New("missing Authorization header")
+	ErrInvalidFormat   = errors.New("invalid Authorization format, expected 'Nostr <base64>'")
+	ErrInvalidBase64   = errors.New("invalid base64 encoding")
+	ErrInvalidEvent    = errors.New("invalid event JSON")
+	ErrWrongKind       = errors.New("invalid event kind, expected 27235")
+	ErrInvalidID       = errors.New("event id does not match the event")
+	ErrInvalidSig      = errors.New("invalid signature")
+	ErrExpiredEvent    = errors.New("event timestamp too old or in future")
+	ErrMissingURL      = errors.New("missing 'u' (URL) tag")
+	ErrURLMismatch     = errors.New("URL mismatch")
+	ErrMissingMethod   = errors.New("missing 'method' tag")
+	ErrMethodMismatch  = errors.New("method mismatch")
+	ErrReplayed        = errors.New("event already used")
+	ErrReplayCheck     = errors.New("could not check the event is unused")
+	ErrBodyTooLarge = errors.New("request body too large")
+	ErrMissingPayload  = errors.New("signed request missing payload tag for body")
+	ErrPayloadMismatch = errors.New("body does not match signed payload hash")
 )
+
+// UsedEvents records the NIP-98 events a service has accepted.
+type UsedEvents interface {
+	// MarkNIP98EventUsed records eventID until expires. It returns false when
+	// the event was already recorded.
+	MarkNIP98EventUsed(ctx context.Context, eventID string, expires time.Time) (bool, error)
+}
 
 // NIP98Config configures NIP-98 validation
 type NIP98Config struct {
 	MaxTimeDrift       time.Duration
 	RequirePayloadHash bool
+	// UsedEventTimeout bounds recording a used event; past it the request
+	// is refused. Default DefaultUsedEventTimeout.
+	UsedEventTimeout time.Duration
+	// Origins are the scheme://host values a signed URL may name, such as
+	// https://me.cloistr.xyz. A URL with any other origin is refused.
+	Origins []string
 }
 
 // DefaultNIP98Config returns sensible defaults
@@ -54,7 +83,8 @@ func DefaultNIP98Config() NIP98Config {
 
 // NIP98Validator validates NIP-98 HTTP Auth events
 type NIP98Validator struct {
-	config NIP98Config
+	config  NIP98Config
+	origins map[string]bool // normalized Origins
 }
 
 // NewNIP98Validator creates a new validator
@@ -62,39 +92,94 @@ func NewNIP98Validator(config NIP98Config) *NIP98Validator {
 	if config.MaxTimeDrift == 0 {
 		config.MaxTimeDrift = DefaultMaxTimeDrift
 	}
-	return &NIP98Validator{config: config}
+	if config.UsedEventTimeout == 0 {
+		config.UsedEventTimeout = DefaultUsedEventTimeout
+	}
+	origins := make(map[string]bool, len(config.Origins))
+	for _, o := range config.Origins {
+		if o = normalizeOrigin(o); o != "" {
+			origins[o] = true
+		}
+	}
+	return &NIP98Validator{config: config, origins: origins}
+}
+
+// normalizeOrigin returns "scheme://host" in lower case, or "" for anything
+// that is not exactly that.
+func normalizeOrigin(o string) string {
+	u, err := url.Parse(strings.TrimSuffix(strings.TrimSpace(o), "/"))
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
 // ValidateRequest validates a NIP-98 Authorization header
 // Returns the authenticated pubkey on success
 func (v *NIP98Validator) ValidateRequest(r *http.Request) (string, error) {
+	event, err := v.validate(r)
+	if err != nil {
+		return "", err
+	}
+	return event.PubKey, nil
+}
+
+// validate runs every check on the request's NIP-98 event and returns it.
+func (v *NIP98Validator) validate(r *http.Request) (*nostr.Event, error) {
 	authHeader := r.Header.Get("Authorization")
 	if authHeader == "" {
-		return "", ErrMissingAuth
+		return nil, ErrMissingAuth
 	}
 
 	if !strings.HasPrefix(authHeader, "Nostr ") {
-		return "", ErrInvalidFormat
+		return nil, ErrInvalidFormat
 	}
 
 	// Decode base64 event
 	base64Event := strings.TrimPrefix(authHeader, "Nostr ")
 	eventJSON, err := base64.StdEncoding.DecodeString(base64Event)
 	if err != nil {
-		return "", ErrInvalidBase64
+		return nil, ErrInvalidBase64
 	}
 
 	// Parse event
 	var event nostr.Event
 	if err := json.Unmarshal(eventJSON, &event); err != nil {
-		return "", ErrInvalidEvent
+		return nil, ErrInvalidEvent
 	}
 
 	// Validate event
 	if err := v.validateEvent(&event, r); err != nil {
-		return "", err
+		return nil, err
+	}
+	if v.config.RequirePayloadHash {
+		if err := checkPayload(&event, r); err != nil {
+			return nil, err
+		}
 	}
 
+	return &event, nil
+}
+
+// ValidateRequestOnce is ValidateRequest that accepts each event once: the
+// event is recorded in used after every other check passes, and refused if
+// it was recorded before or the record cannot be checked.
+func (v *NIP98Validator) ValidateRequestOnce(r *http.Request, used UsedEvents) (string, error) {
+	event, err := v.validate(r)
+	if err != nil {
+		return "", err
+	}
+	expires := event.CreatedAt.Time().Add(5 * v.config.MaxTimeDrift)
+	ctx, cancel := context.WithTimeout(r.Context(), v.config.UsedEventTimeout)
+	defer cancel()
+	fresh, err := used.MarkNIP98EventUsed(ctx, event.ID, expires)
+	if err != nil {
+		slog.Error("NIP-98 used-event record failed", "error", err)
+		return "", ErrReplayCheck
+	}
+	if !fresh {
+		return "", ErrReplayed
+	}
 	return event.PubKey, nil
 }
 
@@ -103,6 +188,12 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 	// Check kind (must be 27235)
 	if event.Kind != NIP98Kind {
 		return ErrWrongKind
+	}
+
+	// The signature covers the event's content but not its id field, which
+	// is the sender's to write: check it is the event's own, first.
+	if !event.CheckID() {
+		return ErrInvalidID
 	}
 
 	// Verify signature
@@ -127,9 +218,8 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 		return ErrMissingURL
 	}
 
-	expectedURL := buildRequestURL(r)
-	if !urlMatches(urlTag, expectedURL) {
-		slog.Debug("URL mismatch", "expected", expectedURL, "got", urlTag)
+	if !v.urlMatches(urlTag, r) {
+		slog.Debug("URL mismatch", "got", urlTag, "path", r.URL.Path)
 		return ErrURLMismatch
 	}
 
@@ -145,6 +235,51 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 	return nil
 }
 
+// BodyBearing reports whether a request with method carries a body that
+// must be signed.
+func BodyBearing(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+// MaxSignedBody is the largest POST, PUT or PATCH body read to check it
+// against the payload tag: any key can sign, so the read must be bounded.
+const MaxSignedBody = 1 << 20
+
+// checkPayload requires a body sent with POST, PUT or PATCH to be the one
+// signed in the payload tag (SHA-256, hex). It reads the body and puts it
+// back for the handler.
+func checkPayload(event *nostr.Event, r *http.Request) error {
+	if !BodyBearing(r.Method) || r.Body == nil {
+		return nil
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxSignedBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return ErrBodyTooLarge
+		}
+		return fmt.Errorf("read body: %w", err)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if len(body) == 0 {
+		return nil
+	}
+	want := getTagValue(event.Tags, "payload")
+	if want == "" {
+		return ErrMissingPayload
+	}
+	sum := sha256.Sum256(body)
+	if !strings.EqualFold(want, hex.EncodeToString(sum[:])) {
+		return ErrPayloadMismatch
+	}
+	return nil
+}
+
 // getTagValue retrieves the first value for a tag
 func getTagValue(tags nostr.Tags, name string) string {
 	for _, tag := range tags {
@@ -155,44 +290,23 @@ func getTagValue(tags nostr.Tags, name string) string {
 	return ""
 }
 
-// buildRequestURL reconstructs the full request URL for validation
-func buildRequestURL(r *http.Request) string {
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
+// urlMatches reports whether the signed URL names this request: its origin
+// is one of the configured origins, and its path and query are the request's.
+// The request's Host and X-Forwarded-* headers are not used: whoever sends
+// the request writes those, so they cannot say which service an event was
+// signed for.
+func (v *NIP98Validator) urlMatches(signed string, r *http.Request) bool {
+	u, err := url.Parse(signed)
+	if err != nil || u.User != nil || u.Fragment != "" {
+		return false
 	}
-	// Check for forwarded protocol (behind reverse proxy/tunnel)
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = proto
+	if !v.origins[normalizeOrigin(u.Scheme+"://"+u.Host)] {
+		return false
 	}
-
-	host := r.Host
-	if fwdHost := r.Header.Get("X-Forwarded-Host"); fwdHost != "" {
-		host = fwdHost
-	}
-
-	// Include query string in URL matching
-	path := r.URL.Path
-	if r.URL.RawQuery != "" {
-		path = path + "?" + r.URL.RawQuery
-	}
-
-	return scheme + "://" + host + path
-}
-
-// urlMatches compares URLs allowing for minor variations
-func urlMatches(a, b string) bool {
-	// Normalize trailing slashes
-	a = strings.TrimSuffix(a, "/")
-	b = strings.TrimSuffix(b, "/")
-
-	// Direct match
-	if a == b {
-		return true
-	}
-
-	// Case-insensitive comparison (hosts can have different cases)
-	return strings.EqualFold(a, b)
+	// Trailing slash and case are forgiven, as before.
+	want := strings.TrimSuffix(r.URL.EscapedPath(), "/")
+	got := strings.TrimSuffix(u.EscapedPath(), "/")
+	return strings.EqualFold(got, want) && u.RawQuery == r.URL.RawQuery
 }
 
 // NIP98Middleware creates Gin middleware for NIP-98 authentication
