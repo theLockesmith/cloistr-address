@@ -3,7 +3,7 @@ module git.aegis-hq.xyz/coldforge/cloistr-me
 go 1.26.6
 
 require (
-	git.aegis-hq.xyz/coldforge/cloistr-common v0.5.0
+	git.aegis-hq.xyz/coldforge/cloistr-common v0.6.3
 	github.com/DATA-DOG/go-sqlmock v1.5.2
 	github.com/coder/websocket v1.8.14
 	github.com/gin-gonic/gin v1.12.0
@@ -66,6 +66,6 @@ require (
 // go-nostr v0.52.3 races in Relay.Close: close() reads r.Connection while
 // the relay's writer goroutine sets it to nil. Not fixed upstream; fixed in
 // our fork (git.aegis-hq.xyz/coldforge/go-nostr, branch cloistr/v0.52.3),
-// whose cloistr.3 tag also checks NIP-04/NIP-44 input lengths. The NWC
+// whose tags from cloistr.3 on also check NIP-04/NIP-44 input lengths. The NWC
 // client tests close the client under -race. Drop this once upstream fixes it.
-replace github.com/nbd-wtf/go-nostr => git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.3
+replace github.com/nbd-wtf/go-nostr => git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.5
