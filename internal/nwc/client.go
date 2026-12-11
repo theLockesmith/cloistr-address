@@ -295,19 +295,15 @@ func (c *Client) readResponses(events <-chan *nostr.Event, respChan chan<- *NWCR
 
 // handleResponse decrypts and parses a response event
 func (c *Client) handleResponse(event *nostr.Event) (*NWCResponse, error) {
-	// Decrypt the content
-	decrypted, err := c.decrypt(event.Content)
+	// A wallet may answer a NIP-44 request in NIP-04. Read the reply either
+	// way, without changing how the client encrypts: that is shared by every
+	// request on the client, and one reply is not a reason to downgrade them.
+	decrypted, err := c.decrypt(event.Content, c.useNIP44)
+	if err != nil && c.useNIP44 {
+		decrypted, err = c.decrypt(event.Content, false)
+	}
 	if err != nil {
-		// If NIP-44 fails, try NIP-04
-		if c.useNIP44 {
-			c.useNIP44 = false
-			decrypted, err = c.decrypt(event.Content)
-			if err != nil {
-				return nil, fmt.Errorf("%w: %v", ErrEncryption, err)
-			}
-		} else {
-			return nil, fmt.Errorf("%w: %v", ErrEncryption, err)
-		}
+		return nil, fmt.Errorf("%w: %v", ErrEncryption, err)
 	}
 
 	// Parse the response
@@ -339,8 +335,8 @@ func (c *Client) encrypt(content string) (string, error) {
 }
 
 // decrypt decrypts content from the wallet using NIP-44 or NIP-04
-func (c *Client) decrypt(content string) (string, error) {
-	if c.useNIP44 {
+func (c *Client) decrypt(content string, useNIP44 bool) (string, error) {
+	if useNIP44 {
 		// NIP-44 decryption
 		conversationKey, err := nip44.GenerateConversationKey(c.config.WalletPubkey, c.clientSecret)
 		if err != nil {

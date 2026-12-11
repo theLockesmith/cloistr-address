@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,8 @@ func walletClient(t *testing.T, reply func(walletSK, clientPK string) string) *C
 			b, _ := json.Marshal(msg)
 			_ = ws.Write(r.Context(), websocket.MessageText, b)
 		}
+		// Each request's reply goes to the subscription filtering on it.
+		subs := map[string]string{}
 		var subID string
 		for {
 			_, data, err := ws.Read(r.Context())
@@ -47,6 +50,15 @@ func walletClient(t *testing.T, reply func(walletSK, clientPK string) string) *C
 			switch kind {
 			case "REQ":
 				_ = json.Unmarshal(msg[1], &subID)
+				for _, raw := range msg[2:] {
+					var f struct {
+						E []string `json:"#e"`
+					}
+					_ = json.Unmarshal(raw, &f)
+					for _, id := range f.E {
+						subs[id] = subID
+					}
+				}
 				send("EOSE", subID)
 			case "EVENT":
 				var req nostr.Event
@@ -62,8 +74,12 @@ func walletClient(t *testing.T, reply func(walletSK, clientPK string) string) *C
 					t.Errorf("sign: %v", err)
 					return
 				}
+				to := subID
+				if id, ok := subs[req.ID]; ok {
+					to = id
+				}
 				send("OK", req.ID, true, "")
-				send("EVENT", subID, resp)
+				send("EVENT", to, resp)
 			}
 		}
 	}))
@@ -208,4 +224,53 @@ func TestReadResponses_PanicBecomesAnError(t *testing.T) {
 	default:
 		t.Fatal("no error was reported")
 	}
+}
+
+func nip04Reply(t *testing.T, result string) func(sk, pk string) string {
+	return func(sk, pk string) string {
+		key, err := nip04.ComputeSharedSecret(pk, sk)
+		if err != nil {
+			t.Errorf("shared secret: %v", err)
+		}
+		content, err := nip04.Encrypt(result, key)
+		if err != nil {
+			t.Errorf("encrypt: %v", err)
+		}
+		return content
+	}
+}
+
+// A reply the client cannot read, or one in NIP-04, is about that reply: the
+// client's next request is still NIP-44.
+func TestMakeInvoice_ReplyDoesNotChangeTheClientsEncryption(t *testing.T) {
+	for name, reply := range map[string]func(sk, pk string) string{
+		"unreadable": func(string, string) string { return "not a ciphertext" },
+		"NIP-04":     nip04Reply(t, `{"result_type":"make_invoice","result":{"invoice":"lnbc1"}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := walletClient(t, reply)
+			_, _ = makeInvoice(c, 2*time.Second)
+			if !c.useNIP44 {
+				t.Error("the client now encrypts with NIP-04")
+			}
+		})
+	}
+}
+
+// One client serving requests at the same time: run with -race.
+func TestMakeInvoice_ConcurrentRequests(t *testing.T) {
+	c := walletClient(t, nip04Reply(t, `{"result_type":"make_invoice","result":{"invoice":"lnbc1"}}`))
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				if got, err := makeInvoice(c, 10*time.Second); err != nil || got.Invoice != "lnbc1" {
+					t.Errorf("MakeInvoice = %+v, %v", got, err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
