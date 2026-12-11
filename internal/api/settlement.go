@@ -17,6 +17,7 @@ const (
 	MetaUsername         = "username"           // address purchases
 	MetaPubkey           = "pubkey"             // who gets the thing
 	MetaProductID        = "product_id"         // product purchases
+	MetaOrderID          = "order_id"           // address purchases: the address_orders row
 	MetaLightningAddress = "lightning_address"  // optional: auto-configure proxy on registration
 )
 
@@ -120,6 +121,7 @@ func (h *Handler) settleProduct(ctx context.Context, invoiceID, pubkey, productI
 		return SettlementOutcome{}, fmt.Errorf("product %q: %w", productID, err)
 	}
 
+	quotas := map[string]int64{}
 	granted := map[string]any{}
 	for quotaType, bytes := range product.GrantsQuotaIncreases {
 		// Reserved: the window, not a quota. Granting it would hand the user
@@ -127,13 +129,18 @@ func (h *Handler) settleProduct(ctx context.Context, invoiceID, pubkey, productI
 		if quotaType == QuotaExpiresDaysKey {
 			continue
 		}
-		if err := h.store.AddQuotaGrant(ctx, pubkey, quotaType, bytes, "purchase", invoiceID, expiresAt); err != nil {
-			return SettlementOutcome{}, err
-		}
+		quotas[quotaType] = bytes
 		granted[quotaType] = bytes
 	}
-	if len(granted) == 0 {
+	if len(quotas) == 0 {
 		return SettlementOutcome{}, fmt.Errorf("product %q grants only %s and no actual quota", productID, QuotaExpiresDaysKey)
+	}
+	added, err := h.store.AddInvoiceGrantsOnce(ctx, invoiceID, pubkey, quotas, expiresAt)
+	if err != nil {
+		return SettlementOutcome{}, err
+	}
+	if !added {
+		return SettlementOutcome{Status: "already_applied", Message: "Grant already recorded"}, nil
 	}
 
 	slog.Info("product settled",

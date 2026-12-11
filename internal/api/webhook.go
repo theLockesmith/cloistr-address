@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -48,8 +49,24 @@ func (h *Handler) handleBTCPayWebhook(c *gin.Context) {
 		"store_id", event.StoreID,
 	)
 
-	// Only process settlement events
-	if event.Type != btcpay.EventInvoiceSettled {
+	// Address orders (invoices minted with an order id) also act on an
+	// invoice that went unpaid, and on a payment that arrived after expiry.
+	orderID, _ := event.Metadata[MetaOrderID].(string)
+	switch event.Type {
+	case btcpay.EventInvoiceSettled:
+	case btcpay.EventInvoiceExpired, btcpay.EventInvoiceInvalid:
+		if orderID == "" {
+			c.JSON(http.StatusOK, gin.H{"status": "ignored", "type": event.Type})
+			return
+		}
+		h.handleUnpaidOrder(c, event, orderID)
+		return
+	case btcpay.EventInvoicePaymentSettled:
+		if orderID == "" || !event.AfterExpiration {
+			c.JSON(http.StatusOK, gin.H{"status": "ignored", "type": event.Type})
+			return
+		}
+	default:
 		// Acknowledge other events but don't process
 		c.JSON(http.StatusOK, gin.H{"status": "ignored", "type": event.Type})
 		return
@@ -119,6 +136,24 @@ func (h *Handler) handleBTCPayWebhook(c *gin.Context) {
 	}
 	amountSats := int64(invoice.Amount)
 
+	if event.Type == btcpay.EventInvoicePaymentSettled &&
+		(invoice.Status != btcpay.StatusExpired || invoice.AdditionalStatus != btcpay.AdditionalStatusPaidLate) {
+		// A payment after expiry that does not yet cover the invoice: credit
+		// it, as on expiry.
+		if invoice.Status == btcpay.StatusExpired && invoice.AdditionalStatus == btcpay.AdditionalStatusPaidPartial {
+			if !h.creditPartPayment(c, event.InvoiceID, orderID) {
+				return
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ignored", "message": "Invoice not fully paid"})
+		return
+	}
+
+	if orderID != "" {
+		h.settleOrder(c, event, orderID, username, amountSats)
+		return
+	}
+
 	// Attempt atomic registration (race-based: first payment wins)
 	addr, err := h.store.AtomicRegisterAddress(ctx, username, h.cfg.Domain, pubkey, false)
 	if err != nil {
@@ -177,7 +212,7 @@ func (h *Handler) handleBTCPayWebhook(c *gin.Context) {
 
 	// Auto-configure Lightning proxy if the invoice carried an address.
 	if lnAddr, _ := event.Metadata[MetaLightningAddress].(string); lnAddr != "" {
-		h.autoConfigureLightning(ctx, addr.ID, &lnAddr, username)
+		h.autoConfigureLightning(ctx, addr.ID, pubkey, &lnAddr, username)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"status":   "registered",
@@ -195,4 +230,102 @@ func metadataKeys(meta map[string]any) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// handleUnpaidOrder gives an order's credit back when its invoice expired or
+// is invalid, and credits whatever was paid towards an invoice that expired
+// partly paid. The order stays open for a late payment.
+func (h *Handler) handleUnpaidOrder(c *gin.Context, event *btcpay.WebhookEvent, orderID string) {
+	invoiceID := event.InvoiceID
+	returned, err := h.store.ReturnOrderCredit(c.Request.Context(), orderID)
+	if errors.Is(err, storage.ErrOrderNotFound) {
+		slog.Error("webhook names an unknown order", "invoice_id", invoiceID, "order_id", orderID)
+		c.JSON(http.StatusOK, gin.H{"status": "error", "message": "Unknown order"})
+		return
+	}
+	if err != nil {
+		// 500 so BTCPay redelivers: the credit is still taken.
+		slog.Error("failed to return order credit", "invoice_id", invoiceID, "order_id", orderID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Credit return failed"})
+		return
+	}
+	if returned > 0 {
+		slog.Info("order credit returned", "invoice_id", invoiceID, "order_id", orderID, "amount_sats", returned)
+	}
+	// After the credit, so a BTCPay outage does not hold it back; a
+	// redelivery returns nothing twice.
+	if event.Type == btcpay.EventInvoiceExpired {
+		invoice, err := h.btcpay.GetInvoice(c.Request.Context(), invoiceID)
+		if err != nil {
+			slog.Error("failed to get invoice details", "invoice_id", invoiceID, "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Invoice lookup failed"})
+			return
+		}
+		if invoice.AdditionalStatus == btcpay.AdditionalStatusPaidPartial && !h.creditPartPayment(c, invoiceID, orderID) {
+			return
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "credit_returned", "credited": returned})
+}
+
+// settleOrder ends a paid order: the name, or the sats back as credit.
+func (h *Handler) settleOrder(c *gin.Context, event *btcpay.WebhookEvent, orderID, username string, paidSats int64) {
+	ctx := c.Request.Context()
+	res, err := h.store.SettleAddressOrder(ctx, orderID, event.InvoiceID, h.cfg.Domain, paidSats)
+	if err != nil {
+		// 500 so BTCPay redelivers: nothing was committed.
+		slog.Error("failed to settle order", "invoice_id", event.InvoiceID, "order_id", orderID, "error", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Settlement failed"})
+		return
+	}
+	if res.Already {
+		c.JSON(http.StatusOK, gin.H{"status": "already_settled", "outcome": res.Outcome})
+		return
+	}
+	if res.Outcome == storage.OrderCredited {
+		slog.Info("order credited instead of registered",
+			"username", username, "invoice_id", event.InvoiceID, "order_id", orderID,
+			"reason", res.Reason, "credited_sats", res.CreditedSats)
+		c.JSON(http.StatusOK, gin.H{
+			"status":   res.Reason,
+			"credited": res.CreditedSats,
+			"message":  "Username not registered, payment credited",
+		})
+		return
+	}
+	slog.Info("address registered via BTCPay",
+		"username", username, "invoice_id", event.InvoiceID, "order_id", orderID, "amount_sats", paidSats)
+	if lnAddr, _ := event.Metadata[MetaLightningAddress].(string); lnAddr != "" {
+		h.autoConfigureLightning(ctx, res.Address.ID, res.Address.Pubkey, &lnAddr, username)
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"status":   "registered",
+		"username": username,
+		"address":  username + "@" + h.cfg.Domain,
+	})
+}
+
+// creditPartPayment credits what has been paid towards an expired order's
+// invoice. On failure it answers 500, so BTCPay redelivers, and returns false.
+func (h *Handler) creditPartPayment(c *gin.Context, invoiceID, orderID string) bool {
+	ctx := c.Request.Context()
+	paid, err := h.btcpay.PaidSats(ctx, invoiceID)
+	if err == nil {
+		var credited int64
+		credited, err = h.store.CreditOrderPartPayment(ctx, orderID, invoiceID, paid)
+		if err == nil {
+			if credited > 0 {
+				slog.Info("part payment credited", "invoice_id", invoiceID, "order_id", orderID, "amount_sats", credited)
+			}
+			return true
+		}
+	}
+	if errors.Is(err, storage.ErrOrderNotFound) {
+		slog.Error("webhook names an unknown order", "invoice_id", invoiceID, "order_id", orderID)
+		c.JSON(http.StatusOK, gin.H{"status": "error", "message": "Unknown order"})
+		return false
+	}
+	slog.Error("failed to credit part payment", "invoice_id", invoiceID, "order_id", orderID, "error", err)
+	c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "message": "Part payment credit failed"})
+	return false
 }

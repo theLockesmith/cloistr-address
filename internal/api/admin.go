@@ -421,7 +421,7 @@ func (h *Handler) adminSetLightning(c *gin.Context) {
 		return
 	}
 
-	if err := h.store.UpsertLightningConfig(ctx, addr.ID, req.Mode, req.ProxyAddress); err != nil {
+	if err := h.store.UpsertLightningConfig(ctx, addr.ID, addr.Pubkey, req.Mode, req.ProxyAddress); err != nil {
 		slog.Error("admin set_lightning failed", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update lightning config"})
 		return

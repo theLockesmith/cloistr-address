@@ -313,6 +313,7 @@ func (s *Storage) AdminTransferAddress(ctx context.Context, actor, sig, username
 	err = tx.QueryRowContext(ctx, `
 		SELECT id, pubkey, is_primary, nip05_active
 		FROM addresses WHERE username = $1 AND domain = $2
+		FOR UPDATE
 	`, username, domain).Scan(&id, &fromPubkey, &wasPrimary, &wasNIP05Active)
 	if err == sql.ErrNoRows {
 		return ErrNotFound
@@ -343,6 +344,12 @@ func (s *Storage) AdminTransferAddress(ctx context.Context, actor, sig, username
 	`, id, toPubkey, isFirstForTarget)
 	if err != nil {
 		return fmt.Errorf("transfer address: %w", err)
+	}
+	// Moving an address to the key that already holds it is not a handover.
+	if fromPubkey != toPubkey {
+		if err := clearOwnerSettings(ctx, tx, id); err != nil {
+			return err
+		}
 	}
 
 	// Promote another address for the source pubkey if this was its primary.

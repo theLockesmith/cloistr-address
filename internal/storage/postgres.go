@@ -489,20 +489,46 @@ func (s *Storage) ListStorageTopups(ctx context.Context) ([]StorageTopup, error)
 	return out, rows.Err()
 }
 
-// AddQuotaGrant records quota bought for a pubkey.
+// GrantSourceTopup marks a grant as bought. The quota_grants source constraint
+// allows only subscription, topup and admin.
+const GrantSourceTopup = "topup"
+
+// AddInvoiceGrantsOnce records the quota an invoice bought, all of it or none,
+// at most once per invoice. BTCPay redelivers webhooks, sometimes while the
+// first delivery is still running: the lock makes the second one wait and then
+// see the grants. Returns false when they were already there.
 //
-// expiresAt nil means the grant does not lapse. reference_id is the invoice ID,
-// which is what makes settlement idempotent: the same invoice must not grant
-// twice if BTCPay retries the webhook.
-func (s *Storage) AddQuotaGrant(ctx context.Context, pubkey, quotaTypeID string, bytes int64, source, referenceID string, expiresAt *time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO quota_grants (pubkey, quota_type_id, bytes, source, reference_id, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, pubkey, quotaTypeID, bytes, source, referenceID, expiresAt)
+// expiresAt nil means the grants do not lapse.
+func (s *Storage) AddInvoiceGrantsOnce(ctx context.Context, invoiceID, pubkey string, quotas map[string]int64, expiresAt *time.Time) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to add quota grant: %w", err)
+		return false, fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	return nil
+	defer func() { _ = tx.Rollback() }() // ErrTxDone after Commit is expected
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('quota_grants:' || $1, 0))`, invoiceID); err != nil {
+		return false, fmt.Errorf("failed to lock invoice: %w", err)
+	}
+	var exists bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM quota_grants WHERE reference_id = $1)`, invoiceID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("failed to check quota grant: %w", err)
+	}
+	if exists {
+		return false, nil
+	}
+	for quotaTypeID, bytes := range quotas {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO quota_grants (pubkey, quota_type_id, bytes, source, reference_id, expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+		`, pubkey, quotaTypeID, bytes, GrantSourceTopup, invoiceID, expiresAt); err != nil {
+			return false, fmt.Errorf("failed to add quota grant: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("failed to commit: %w", err)
+	}
+	return true, nil
 }
 
 // QuotaGrantExists reports whether a grant has already been recorded for this
@@ -603,22 +629,27 @@ type LightningConfigUpdate struct {
 	NWCSecretEncrypted string
 }
 
-func (s *Storage) UpsertLightningConfig(ctx context.Context, addressID int64, mode, proxyAddress string) error {
-	return s.UpsertLightningConfigFull(ctx, addressID, LightningConfigUpdate{
+func (s *Storage) UpsertLightningConfig(ctx context.Context, addressID int64, owner, mode, proxyAddress string) error {
+	return s.UpsertLightningConfigFull(ctx, addressID, owner, LightningConfigUpdate{
 		Mode:         mode,
 		ProxyAddress: proxyAddress,
 	})
 }
 
-// UpsertLightningConfigFull upserts lightning config with all fields including NWC
-func (s *Storage) UpsertLightningConfigFull(ctx context.Context, addressID int64, update LightningConfigUpdate) error {
-	_, err := s.db.ExecContext(ctx, `
+// UpsertLightningConfigFull upserts lightning config with all fields including NWC.
+// It returns ErrNotFound unless owner holds the address at the moment of the
+// write: the row lock waits out a transfer in progress, so a previous owner
+// cannot put their wallet back on an address they have just handed over.
+func (s *Storage) UpsertLightningConfigFull(ctx context.Context, addressID int64, owner string, update LightningConfigUpdate) error {
+	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO address_lightning (
 			address_id, mode, proxy_address,
 			nwc_relay_url, nwc_wallet_pubkey, nwc_secret_encrypted,
 			nwc_error_count, enabled, updated_at
 		)
-		VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), 0, true, NOW())
+		SELECT a.id, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''), 0, true, NOW()
+		FROM addresses a WHERE a.id = $1 AND a.pubkey = $7
+		FOR UPDATE
 		ON CONFLICT (address_id) DO UPDATE SET
 			mode = EXCLUDED.mode,
 			proxy_address = CASE WHEN EXCLUDED.mode = 'proxy' THEN EXCLUDED.proxy_address ELSE NULL END,
@@ -629,17 +660,36 @@ func (s *Storage) UpsertLightningConfigFull(ctx context.Context, addressID int64
 			nwc_last_error = CASE WHEN EXCLUDED.mode = 'nwc' THEN NULL ELSE address_lightning.nwc_last_error END,
 			enabled = CASE WHEN EXCLUDED.mode = 'disabled' THEN false ELSE true END,
 			updated_at = NOW()
-	`, addressID, update.Mode, update.ProxyAddress, update.NWCRelayURL, update.NWCWalletPubkey, update.NWCSecretEncrypted)
+	`, addressID, update.Mode, update.ProxyAddress, update.NWCRelayURL, update.NWCWalletPubkey, update.NWCSecretEncrypted, owner)
 	if err != nil {
 		return fmt.Errorf("failed to upsert lightning config: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("failed to upsert lightning config: %w", err)
+	} else if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
 
-// TransferAddress transfers ownership of an address to a new pubkey.
+// clearOwnerSettings removes what the previous owner configured on an address:
+// the wallet that receives its payments, and its relay hints.
+func clearOwnerSettings(ctx context.Context, tx *sql.Tx, addressID int64) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM address_lightning WHERE address_id = $1`, addressID); err != nil {
+		return fmt.Errorf("clear lightning config: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM address_relays WHERE address_id = $1`, addressID); err != nil {
+		return fmt.Errorf("clear relays: %w", err)
+	}
+	return nil
+}
+
+// TransferAddress transfers an address from fromPubkey to newPubkey. It returns
+// ErrNotFound if fromPubkey no longer holds it.
 // It handles is_primary / nip05_active reassignment for both the source and target
-// pubkeys, and writes the ownership interval transition, all within a single tx.
-func (s *Storage) TransferAddress(ctx context.Context, addressID int64, newPubkey string) error {
+// pubkeys, clears the previous owner's settings, and writes the ownership interval
+// transition, all within a single tx.
+func (s *Storage) TransferAddress(ctx context.Context, addressID int64, fromPubkey, newPubkey string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -652,12 +702,13 @@ func (s *Storage) TransferAddress(ctx context.Context, addressID int64, newPubke
 	}
 
 	// Fetch current state of the address being transferred.
-	var fromPubkey, username, domain string
+	var username, domain string
 	var wasPrimary, wasNIP05Active bool
 	err = tx.QueryRowContext(ctx, `
-		SELECT pubkey, username, domain, is_primary, nip05_active
-		FROM addresses WHERE id = $1
-	`, addressID).Scan(&fromPubkey, &username, &domain, &wasPrimary, &wasNIP05Active)
+		SELECT username, domain, is_primary, nip05_active
+		FROM addresses WHERE id = $1 AND pubkey = $2
+		FOR UPDATE
+	`, addressID, fromPubkey).Scan(&username, &domain, &wasPrimary, &wasNIP05Active)
 	if err == sql.ErrNoRows {
 		return ErrNotFound
 	}
@@ -694,6 +745,9 @@ func (s *Storage) TransferAddress(ctx context.Context, addressID int64, newPubke
 	`, addressID, newPubkey, isFirstForTarget)
 	if err != nil {
 		return fmt.Errorf("transfer address: %w", err)
+	}
+	if err := clearOwnerSettings(ctx, tx, addressID); err != nil {
+		return err
 	}
 
 	// Promote another address for the source pubkey if needed.
@@ -774,9 +828,22 @@ func (s *Storage) AtomicRegisterAddress(ctx context.Context, username, domain, p
 	}
 	defer func() { _ = tx.Rollback() }() // ErrTxDone after Commit is expected
 
+	addr, err := registerAddressTx(ctx, tx, username, domain, pubkey, autoAssigned)
+	if err != nil || addr == nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("failed to commit: %w", err)
+	}
+	return addr, nil
+}
+
+// registerAddressTx is AtomicRegisterAddress inside the caller's transaction,
+// which commits it.
+func registerAddressTx(ctx context.Context, tx *sql.Tx, username, domain, pubkey string, autoAssigned bool) (*Address, error) {
 	// Check availability within transaction
 	var exists bool
-	err = tx.QueryRowContext(ctx, `
+	err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM addresses
 			WHERE username = $1 AND domain = $2 AND active = true
@@ -880,10 +947,6 @@ func (s *Storage) AtomicRegisterAddress(ctx context.Context, username, domain, p
 			slog.Warn("failed to inherit lightning config",
 				"source_id", primaryAddrID, "dest_id", addr.ID, "error", err)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to commit: %w", err)
 	}
 
 	return addr, nil

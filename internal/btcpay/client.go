@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"strings"
@@ -90,6 +91,7 @@ type WebhookEvent struct {
 	Metadata           map[string]interface{} `json:"metadata,omitempty"`
 	ManuallyMarked     bool                   `json:"manuallyMarked,omitempty"`
 	OverPaid           bool                   `json:"overPaid,omitempty"`
+	AfterExpiration    bool                   `json:"afterExpiration,omitempty"` // InvoicePaymentSettled: paid after the invoice expired
 }
 
 // Invoice status constants
@@ -99,6 +101,9 @@ const (
 	StatusExpired    = "Expired"
 	StatusInvalid    = "Invalid"
 	StatusSettled    = "Settled"
+
+	// AdditionalStatusPaidLate: an expired invoice paid in full afterwards.
+	AdditionalStatusPaidLate = "PaidLate"
 )
 
 // Webhook event types
@@ -109,6 +114,7 @@ const (
 	EventInvoiceExpired         = "InvoiceExpired"
 	EventInvoiceSettled         = "InvoiceSettled"
 	EventInvoiceInvalid         = "InvoiceInvalid"
+	EventInvoicePaymentSettled  = "InvoicePaymentSettled"
 )
 
 // NewClient creates a new BTCPay client
@@ -241,6 +247,10 @@ func (c *Client) send(ctx context.Context, method, url string, body []byte) (int
 	return resp.StatusCode, respBody, nil
 }
 
+// InvoiceExpirationMinutes is how long an invoice made by CreateInvoice can
+// be paid before it expires.
+const InvoiceExpirationMinutes = 60
+
 // CreateInvoice creates a new invoice for the specified amount in satoshis.
 //
 // Retries ONLY ErrPaymentMethodUnavailable, and only while the budget allows a
@@ -255,7 +265,7 @@ func (c *Client) CreateInvoice(ctx context.Context, amountSats int64, metadata m
 		Checkout: &InvoiceCheckout{
 			SpeedPolicy:       "HighSpeed",                      // Immediate confirmation for Lightning
 			PaymentMethods:    []string{"BTC-LightningNetwork"}, // Lightning only
-			ExpirationMinutes: 60,                               // 1 hour
+			ExpirationMinutes: InvoiceExpirationMinutes,
 		},
 	}
 
@@ -384,4 +394,41 @@ func (c *Client) ParseWebhookEvent(body []byte) (*WebhookEvent, error) {
 		return nil, fmt.Errorf("failed to unmarshal webhook: %w", err)
 	}
 	return &event, nil
+}
+
+// AdditionalStatusPaidPartial: an invoice paid in part.
+const AdditionalStatusPaidPartial = "PaidPartial"
+
+// PaidSats is what has been paid towards an invoice priced in SATS, by all
+// payment methods together. BTCPay gives each method's totalPaid (the
+// invoice's total, in that method's currency) and its rate to the invoice's
+// currency; the largest product is taken, rounded down.
+func (c *Client) PaidSats(ctx context.Context, invoiceID string) (int64, error) {
+	methods, err := c.GetInvoicePaymentMethods(ctx, invoiceID)
+	if err != nil {
+		return 0, err
+	}
+	var paid int64
+	for _, m := range methods {
+		total, ok := new(big.Rat).SetString(m.TotalPaid)
+		if !ok {
+			return 0, fmt.Errorf("payment method %s: totalPaid %q", m.PaymentMethod, m.TotalPaid)
+		}
+		if total.Sign() == 0 {
+			continue
+		}
+		rate, ok := new(big.Rat).SetString(m.Rate)
+		if !ok || rate.Sign() <= 0 {
+			return 0, fmt.Errorf("payment method %s: rate %q", m.PaymentMethod, m.Rate)
+		}
+		sats := new(big.Rat).Mul(total, rate)
+		n := new(big.Int).Quo(sats.Num(), sats.Denom())
+		if !n.IsInt64() {
+			return 0, fmt.Errorf("payment method %s: %s sats", m.PaymentMethod, n)
+		}
+		if n.Int64() > paid {
+			paid = n.Int64()
+		}
+	}
+	return paid, nil
 }

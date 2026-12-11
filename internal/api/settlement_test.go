@@ -79,9 +79,13 @@ func TestSettleProduct_GrantsQuotaWithExpiry(t *testing.T) {
 	mock.ExpectQuery("FROM products").WillReturnRows(
 		sqlmock.NewRows([]string{"id", "display_name", "price_sats", "product_type", "billing_period", "grants_quota_increases", "enabled"}).
 			AddRow("storage_topup_10", "Storage +10 GiB (30d)", int64(500), "one_time", "", []byte(`{"storage_bytes":10737418240,"expires_days":30}`), true))
+	mock.ExpectBegin()
+	mock.ExpectExec("pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO quota_grants").
-		WithArgs("pk", "storage_bytes", int64(10737418240), "purchase", "inv1", now.AddDate(0, 0, 30)).
+		WithArgs("pk", "storage_bytes", int64(10737418240), "topup", "inv1", now.AddDate(0, 0, 30)).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
 
 	out, err := h.settleProduct(context.Background(), "inv1", "pk", "storage_topup_10", now)
 	if err != nil {
@@ -152,9 +156,13 @@ func TestSettleProduct_DoesNotGrantTheWindowAsQuota(t *testing.T) {
 			AddRow("storage_topup_10", "Storage +10 GiB (30d)", int64(500), "one_time", "",
 				[]byte(`{"storage_bytes":10737418240,"expires_days":30}`), true))
 	// EXACTLY ONE grant, for storage_bytes, with the 30-day expiry applied.
+	mock.ExpectBegin()
+	mock.ExpectExec("pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectExec("INSERT INTO quota_grants").
-		WithArgs("pk", "storage_bytes", int64(10737418240), "purchase", "inv1", now.AddDate(0, 0, 30)).
+		WithArgs("pk", "storage_bytes", int64(10737418240), "topup", "inv1", now.AddDate(0, 0, 30)).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
 
 	out, err := h.settleProduct(context.Background(), "inv1", "pk", "storage_topup_10", now)
 	if err != nil {
