@@ -78,9 +78,7 @@ func walletClient(t *testing.T, reply func(walletSK, clientPK string) string) *C
 	if err := c.Connect(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// No c.Close: go-nostr v0.52.3's Relay.close reads r.Connection while the
-	// relay's own goroutine sets it to nil, which -race reports. The test
-	// server going away is enough.
+	t.Cleanup(c.Close)
 	return c
 }
 
@@ -143,6 +141,32 @@ func TestMakeInvoice_MalformedReplyIsAnError(t *testing.T) {
 				t.Fatalf("MakeInvoice = %+v, want an error", got)
 			}
 		})
+	}
+}
+
+func TestDecryptNIP04_RefusesWhatTheLibraryCannotRead(t *testing.T) {
+	key := make([]byte, 32)
+	valid, err := nip04.Encrypt("hello", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := decryptNIP04(valid, key); err != nil || got != "hello" {
+		t.Fatalf("valid = %q, %v", got, err)
+	}
+	b64 := func(n int) string { return base64.StdEncoding.EncodeToString(make([]byte, n)) }
+	for name, content := range map[string]string{
+		"an IV of 8 bytes":   b64(16) + "?iv=" + b64(8),
+		"an IV of 17 bytes":  b64(16) + "?iv=" + b64(17),
+		"no IV":              b64(16) + "?iv=",
+		"15 bytes of cipher": b64(15) + "?iv=" + b64(16),
+		"17 bytes of cipher": b64(17) + "?iv=" + b64(16),
+		"no cipher":          "?iv=" + b64(16),
+		"no IV separator":    b64(16),
+		"two IV separators":  b64(16) + "?iv=" + b64(16) + "?iv=" + b64(16),
+	} {
+		if got, err := decryptNIP04(content, key); err == nil {
+			t.Errorf("%s = %q, want an error", name, got)
+		}
 	}
 }
 

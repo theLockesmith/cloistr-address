@@ -11,8 +11,10 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip44"
 )
 
-// go-nostr's Decrypt functions panic on some malformed input. These check for
-// it first, so content from a wallet can only ever produce an error.
+// Upstream go-nostr's Decrypt functions panic on some malformed input. Our
+// fork (go.mod's replace, v0.52.3-cloistr.3) checks lengths itself; these
+// check first anyway, so content from a wallet can only ever produce an error
+// whichever go-nostr is built in.
 
 // decryptNIP04 refuses an IV that is not one block, and ciphertext that is not
 // a whole number of blocks.
