@@ -62,3 +62,10 @@ require (
 	golang.org/x/text v0.40.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
+
+// go-nostr v0.52.3 races in Relay.Close: close() reads r.Connection while
+// the relay's writer goroutine sets it to nil. Not fixed upstream; fixed in
+// our fork (git.aegis-hq.xyz/coldforge/go-nostr, branch cloistr/v0.52.3),
+// whose cloistr.3 tag also checks NIP-04/NIP-44 input lengths. The NWC
+// client tests close the client under -race. Drop this once upstream fixes it.
+replace github.com/nbd-wtf/go-nostr => git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.3

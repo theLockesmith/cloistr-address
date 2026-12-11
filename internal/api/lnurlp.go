@@ -449,7 +449,7 @@ func (h *Handler) handleNWCInvoice(c *gin.Context, ctx context.Context, lnConfig
 	slog.Info("NWC invoice generated",
 		"username", username,
 		"amount_msat", amount,
-		"payment_hash", invoiceResp.PaymentHash[:8]+"...",
+		"payment_hash", safePrefix(invoiceResp.PaymentHash),
 	)
 
 	metrics.LNURLRequests.WithLabelValues("callback", "nwc_success").Inc()
