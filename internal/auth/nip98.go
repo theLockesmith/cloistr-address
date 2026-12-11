@@ -43,6 +43,9 @@ var (
 type NIP98Config struct {
 	MaxTimeDrift       time.Duration
 	RequirePayloadHash bool
+	// Origins are the scheme://host values a signed URL may name, such as
+	// https://me.cloistr.xyz. A URL with any other origin is refused.
+	Origins []string
 }
 
 // DefaultNIP98Config returns sensible defaults

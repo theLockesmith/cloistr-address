@@ -11,15 +11,34 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 )
 
-const testURL = "http://me.example/api/v1/addresses/me"
+const (
+	testOrigin = "https://me.example"
+	testPath   = "/api/v1/addresses/me"
+	testURL    = testOrigin + testPath
+)
+
+// inside is where requests arrive: the service's own address, behind the
+// proxy that terminated TLS.
+const inside = "http://cloistr-me:8080"
+
+func testValidator() *NIP98Validator {
+	cfg := DefaultNIP98Config()
+	cfg.Origins = []string{testOrigin, "https://example"}
+	return NewNIP98Validator(cfg)
+}
 
 // signedHeader is a valid NIP-98 header for GET testURL, after edit changes
 // the signed event.
 func signedHeader(t *testing.T, edit func(*nostr.Event)) string {
 	t.Helper()
+	return signedHeaderFor(t, testURL, edit)
+}
+
+func signedHeaderFor(t *testing.T, u string, edit func(*nostr.Event)) string {
+	t.Helper()
 	ev := nostr.Event{
 		Kind: NIP98Kind, CreatedAt: nostr.Now(),
-		Tags: nostr.Tags{{"u", testURL}, {"method", "GET"}},
+		Tags: nostr.Tags{{"u", u}, {"method", "GET"}},
 	}
 	if err := ev.Sign(nostr.GeneratePrivateKey()); err != nil {
 		t.Fatal(err)
@@ -35,9 +54,16 @@ func signedHeader(t *testing.T, edit func(*nostr.Event)) string {
 }
 
 func validate(header string) error {
-	r := httptest.NewRequest("GET", testURL, nil)
+	return validateAt(inside+testPath, header, nil)
+}
+
+func validateAt(target, header string, extra map[string]string) error {
+	r := httptest.NewRequest("GET", target, nil)
 	r.Header.Set("Authorization", header)
-	_, err := NewNIP98Validator(DefaultNIP98Config()).ValidateRequest(r)
+	for k, v := range extra {
+		r.Header.Set(k, v)
+	}
+	_, err := testValidator().ValidateRequest(r)
 	return err
 }
 
@@ -67,5 +93,76 @@ func TestValidateRequest_RefusesAnIDThatIsNotTheEvents(t *testing.T) {
 				t.Fatalf("err = %v, want ErrInvalidID", err)
 			}
 		})
+	}
+}
+
+// The signed URL names one of the service's own origins, whatever Host or
+// forwarding headers the request arrived with.
+func TestValidateRequest_AcceptsAConfiguredOrigin(t *testing.T) {
+	for name, c := range map[string]struct {
+		signed string
+		extra  map[string]string
+	}{
+		"me host":                  {testURL, nil},
+		"apex host":                {"https://example" + testPath, nil},
+		"host in upper case":       {"https://ME.example" + testPath, nil},
+		"forwarded host elsewhere": {testURL, map[string]string{"X-Forwarded-Host": "other.example", "X-Forwarded-Proto": "http"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateAt(inside+testPath, signedHeaderFor(t, c.signed, nil), c.extra); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// An event signed for another service is not accepted here, even when the
+// request claims, through forwarding headers, to be for that service.
+func TestValidateRequest_RefusesAnotherOrigin(t *testing.T) {
+	forwardedAs := func(host string) map[string]string {
+		return map[string]string{"X-Forwarded-Host": host, "X-Forwarded-Proto": "https"}
+	}
+	for name, c := range map[string]struct {
+		signed string
+		extra  map[string]string
+	}{
+		"another service":        {"https://other.example" + testPath, forwardedAs("other.example")},
+		"a longer host":          {"https://me.example.evil" + testPath, forwardedAs("me.example.evil")},
+		"plain http":             {"http://me.example" + testPath, map[string]string{"X-Forwarded-Proto": "http", "X-Forwarded-Host": "me.example"}},
+		"another port":           {"https://me.example:8443" + testPath, forwardedAs("me.example:8443")},
+		"credentials in the URL": {"https://me.example@other.example" + testPath, forwardedAs("me.example@other.example")},
+		"no scheme":              {"me.example" + testPath, forwardedAs("me.example")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := validateAt(inside+testPath, signedHeaderFor(t, c.signed, nil), c.extra)
+			if !errors.Is(err, ErrURLMismatch) {
+				t.Fatalf("err = %v, want ErrURLMismatch", err)
+			}
+		})
+	}
+}
+
+func TestValidateRequest_PathAndQueryMustMatch(t *testing.T) {
+	for name, c := range map[string]struct{ signed, target string }{
+		"another path":  {testOrigin + "/api/v1/credits", inside + testPath},
+		"another query": {testURL + "?a=1", inside + testPath + "?a=2"},
+		"query dropped": {testURL, inside + testPath + "?a=1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := validateAt(c.target, signedHeaderFor(t, c.signed, nil), nil); !errors.Is(err, ErrURLMismatch) {
+				t.Fatalf("err = %v, want ErrURLMismatch", err)
+			}
+		})
+	}
+	if err := validateAt(inside+testPath+"?a=1", signedHeaderFor(t, testURL+"?a=1", nil), nil); err != nil {
+		t.Fatalf("same query: %v", err)
+	}
+}
+
+func TestValidateRequest_NoOriginsRefusesEverything(t *testing.T) {
+	r := httptest.NewRequest("GET", testURL, nil)
+	r.Header.Set("Authorization", signedHeader(t, nil))
+	if _, err := NewNIP98Validator(DefaultNIP98Config()).ValidateRequest(r); !errors.Is(err, ErrURLMismatch) {
+		t.Fatalf("err = %v, want ErrURLMismatch", err)
 	}
 }
