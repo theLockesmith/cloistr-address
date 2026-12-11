@@ -38,6 +38,8 @@ var (
 	ErrURLMismatch   = errors.New("URL mismatch")
 	ErrMissingMethod = errors.New("missing 'method' tag")
 	ErrMethodMismatch = errors.New("method mismatch")
+	ErrMissingPayload  = errors.New("signed request missing payload tag for body")
+	ErrPayloadMismatch = errors.New("body does not match signed payload hash")
 )
 
 // NIP98Config configures NIP-98 validation

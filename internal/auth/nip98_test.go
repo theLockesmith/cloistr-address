@@ -1,9 +1,13 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -164,5 +168,75 @@ func TestValidateRequest_NoOriginsRefusesEverything(t *testing.T) {
 	r.Header.Set("Authorization", signedHeader(t, nil))
 	if _, err := NewNIP98Validator(DefaultNIP98Config()).ValidateRequest(r); !errors.Is(err, ErrURLMismatch) {
 		t.Fatalf("err = %v, want ErrURLMismatch", err)
+	}
+}
+
+// bodyRequest is a request to testURL with body, signed with tags added.
+func bodyRequest(t *testing.T, method, body string, tags ...nostr.Tag) *http.Request {
+	t.Helper()
+	ev := nostr.Event{
+		Kind: NIP98Kind, CreatedAt: nostr.Now(),
+		Tags: append(nostr.Tags{{"u", testURL}, {"method", method}}, tags...),
+	}
+	if err := ev.Sign(nostr.GeneratePrivateKey()); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(ev)
+	r := httptest.NewRequest(method, inside+testPath, strings.NewReader(body))
+	r.Header.Set("Authorization", "Nostr "+base64.StdEncoding.EncodeToString(b))
+	return r
+}
+
+func payloadOf(body string) nostr.Tag {
+	sum := sha256.Sum256([]byte(body))
+	return nostr.Tag{"payload", hex.EncodeToString(sum[:])}
+}
+
+func requiringPayload() *NIP98Validator {
+	cfg := DefaultNIP98Config()
+	cfg.Origins = []string{testOrigin}
+	cfg.RequirePayloadHash = true
+	return NewNIP98Validator(cfg)
+}
+
+// A body sent with POST, PUT or PATCH must be the body that was signed.
+func TestValidateRequest_BodyMustBeSigned(t *testing.T) {
+	const body = `{"new_pubkey":"ab"}`
+	for _, method := range []string{"POST", "PUT", "PATCH"} {
+		t.Run(method, func(t *testing.T) {
+			for name, c := range map[string]struct {
+				tags []nostr.Tag
+				want error
+			}{
+				"no payload tag":    {nil, ErrMissingPayload},
+				"another body's":    {[]nostr.Tag{payloadOf(`{"new_pubkey":"cd"}`)}, ErrPayloadMismatch},
+				"an empty payload":  {[]nostr.Tag{{"payload", ""}}, ErrMissingPayload},
+				"the body's own":    {[]nostr.Tag{payloadOf(body)}, nil},
+				"in upper case hex": {[]nostr.Tag{{"payload", strings.ToUpper(payloadOf(body)[1])}}, nil},
+			} {
+				r := bodyRequest(t, method, body, c.tags...)
+				if _, err := requiringPayload().ValidateRequest(r); !errors.Is(err, c.want) {
+					t.Errorf("%s: err = %v, want %v", name, err, c.want)
+					continue
+				}
+				// The handler still reads the whole body.
+				if got, _ := io.ReadAll(r.Body); c.want == nil && string(got) != body {
+					t.Errorf("%s: handler reads %q, want %q", name, got, body)
+				}
+			}
+		})
+	}
+}
+
+// No body, or a method that carries none, needs no payload tag.
+func TestValidateRequest_NoBodyNeedsNoPayload(t *testing.T) {
+	for name, r := range map[string]*http.Request{
+		"GET":           bodyRequest(t, "GET", ""),
+		"DELETE":        bodyRequest(t, "DELETE", ""),
+		"POST, no body": bodyRequest(t, "POST", ""),
+	} {
+		if _, err := requiringPayload().ValidateRequest(r); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
