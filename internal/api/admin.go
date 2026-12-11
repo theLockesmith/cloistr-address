@@ -1,13 +1,10 @@
 package api
 
 import (
-	"bytes"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -103,35 +100,10 @@ func (h *Handler) adminAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		// 3. For body-bearing methods, bind the body hash to the signature.
-		if bodyBearing(c.Request.Method) {
-			body, err := io.ReadAll(c.Request.Body)
-			if err != nil {
-				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Cannot read body"})
-				return
-			}
-			// Restore the body for the handler's ShouldBindJSON.
-			c.Request.Body = io.NopCloser(bytes.NewReader(body))
+		// (Step 1 also checked a POST/PUT/PATCH body against the signed
+		// payload tag: RequirePayloadHash.)
 
-			if len(body) > 0 {
-				want := getTag(event.Tags, "payload")
-				if want == "" {
-					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-						"error": "Signed request missing payload tag for body",
-					})
-					return
-				}
-				sum := sha256.Sum256(body)
-				if !strings.EqualFold(want, hex.EncodeToString(sum[:])) {
-					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-						"error": "Body does not match signed payload hash",
-					})
-					return
-				}
-			}
-		}
-
-		// 4. Authorize: platform admin only for the /admin surface.
+		// 3. Authorize: platform admin only for the /admin surface.
 		isAdmin, err := h.store.IsPlatformAdmin(c.Request.Context(), pubkey)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"error": "authz check failed"})
@@ -180,15 +152,6 @@ func getTag(tags nostr.Tags, name string) string {
 		}
 	}
 	return ""
-}
-
-func bodyBearing(method string) bool {
-	switch method {
-	case http.MethodPost, http.MethodPut, http.MethodPatch:
-		return true
-	default:
-		return false
-	}
 }
 
 func safePrefix(pubkey string) string {

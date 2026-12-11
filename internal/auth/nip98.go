@@ -1,9 +1,14 @@
 package auth
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -38,6 +43,9 @@ var (
 	ErrURLMismatch   = errors.New("URL mismatch")
 	ErrMissingMethod = errors.New("missing 'method' tag")
 	ErrMethodMismatch = errors.New("method mismatch")
+	ErrBodyTooLarge    = errors.New("request body too large")
+	ErrMissingPayload  = errors.New("signed request missing payload tag for body")
+	ErrPayloadMismatch = errors.New("body does not match signed payload hash")
 )
 
 // NIP98Config configures NIP-98 validation
@@ -116,6 +124,11 @@ func (v *NIP98Validator) ValidateRequest(r *http.Request) (string, error) {
 	if err := v.validateEvent(&event, r); err != nil {
 		return "", err
 	}
+	if v.config.RequirePayloadHash {
+		if err := checkPayload(&event, r); err != nil {
+			return "", err
+		}
+	}
 
 	return event.PubKey, nil
 }
@@ -169,6 +182,51 @@ func (v *NIP98Validator) validateEvent(event *nostr.Event, r *http.Request) erro
 		return ErrMethodMismatch
 	}
 
+	return nil
+}
+
+// BodyBearing reports whether a request with method carries a body that
+// must be signed.
+func BodyBearing(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+// MaxSignedBody is the largest POST, PUT or PATCH body read to check it
+// against the payload tag: any key can sign, so the read must be bounded.
+const MaxSignedBody = 1 << 20
+
+// checkPayload requires a body sent with POST, PUT or PATCH to be the one
+// signed in the payload tag (SHA-256, hex). It reads the body and puts it
+// back for the handler.
+func checkPayload(event *nostr.Event, r *http.Request) error {
+	if !BodyBearing(r.Method) || r.Body == nil {
+		return nil
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, MaxSignedBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return ErrBodyTooLarge
+		}
+		return fmt.Errorf("read body: %w", err)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if len(body) == 0 {
+		return nil
+	}
+	want := getTagValue(event.Tags, "payload")
+	if want == "" {
+		return ErrMissingPayload
+	}
+	sum := sha256.Sum256(body)
+	if !strings.EqualFold(want, hex.EncodeToString(sum[:])) {
+		return ErrPayloadMismatch
+	}
 	return nil
 }
 
