@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/api"
+	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/btcpay"
 	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-me/internal/storage"
@@ -46,6 +47,10 @@ func main() {
 
 	// Initialize HTTP API handler
 	handler := api.NewHandler(cfg, store)
+
+	// Return the credit of orders that never got an invoice (the process
+	// stopped in between), once that invoice would have expired.
+	go sweepAbandonedOrders(store)
 
 	// Create router
 	router := handler.Router()
@@ -84,4 +89,28 @@ func main() {
 	}
 
 	slog.Info("shutdown complete")
+}
+
+// abandonedOrderAge is how long an order may go without an invoice before its
+// credit is returned: the invoice lifetime, plus a margin.
+const abandonedOrderAge = btcpay.InvoiceExpirationMinutes*time.Minute + 15*time.Minute
+
+// sweepAbandonedOrders runs ReturnAbandonedOrderCredits at start and every
+// 10 minutes. The process exits without stopping it.
+func sweepAbandonedOrders(store *storage.Storage) {
+	sweep := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		n, sats, err := store.ReturnAbandonedOrderCredits(ctx, abandonedOrderAge)
+		if n > 0 {
+			slog.Info("returned credit of orders with no invoice", "orders", n, "amount_sats", sats)
+		}
+		if err != nil {
+			slog.Error("failed to return credit of orders with no invoice", "error", err)
+		}
+	}
+	sweep()
+	for range time.Tick(10 * time.Minute) {
+		sweep()
+	}
 }

@@ -247,6 +247,10 @@ func (c *Client) send(ctx context.Context, method, url string, body []byte) (int
 	return resp.StatusCode, respBody, nil
 }
 
+// InvoiceExpirationMinutes is how long an invoice made by CreateInvoice can
+// be paid before it expires.
+const InvoiceExpirationMinutes = 60
+
 // CreateInvoice creates a new invoice for the specified amount in satoshis.
 //
 // Retries ONLY ErrPaymentMethodUnavailable, and only while the budget allows a
@@ -261,7 +265,7 @@ func (c *Client) CreateInvoice(ctx context.Context, amountSats int64, metadata m
 		Checkout: &InvoiceCheckout{
 			SpeedPolicy:       "HighSpeed",                      // Immediate confirmation for Lightning
 			PaymentMethods:    []string{"BTC-LightningNetwork"}, // Lightning only
-			ExpirationMinutes: 60,                               // 1 hour
+			ExpirationMinutes: InvoiceExpirationMinutes,
 		},
 	}
 

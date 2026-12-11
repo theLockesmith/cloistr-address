@@ -342,6 +342,13 @@ func (h *Handler) createPurchaseInvoice(c *gin.Context) {
 		return
 	}
 
+	// Record the invoice on the order. If this fails the order is still
+	// settled by the invoice's webhooks; only the abandoned-order sweep may
+	// return its credit early, and settling takes it again if it is paid.
+	if err := h.store.SetOrderInvoice(context.WithoutCancel(ctx), orderID, invoice.ID); err != nil {
+		slog.Error("failed to record order invoice", "order_id", orderID, "invoice_id", invoice.ID, "error", err)
+	}
+
 	// Get payment methods to retrieve BOLT11 invoice
 	var paymentRequest string
 	methods, err := h.btcpay.GetInvoicePaymentMethods(ctx, invoice.ID)

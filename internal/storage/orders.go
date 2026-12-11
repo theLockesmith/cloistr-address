@@ -122,15 +122,64 @@ func (s *Storage) ReturnOrderCredit(ctx context.Context, orderID string) (int64,
 	return o.creditSats, nil
 }
 
-// SetOrderInvoice records the BTCPay invoice made for an open order.
+// SetOrderInvoice records the BTCPay invoice made for an open order. An
+// order with an invoice is left to that invoice's webhooks; one without is
+// returned by ReturnAbandonedOrderCredits.
 func (s *Storage) SetOrderInvoice(ctx context.Context, orderID, invoiceID string) error {
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE address_orders SET invoice_id = $2, updated_at = NOW()
+		WHERE order_id = $1 AND invoice_id IS NULL
+	`, orderID, invoiceID); err != nil {
+		return fmt.Errorf("failed to record order invoice: %w", err)
+	}
 	return nil
 }
 
 // ReturnAbandonedOrderCredits gives back the credit of every open order that
-// has no invoice recorded olderThan after it opened.
+// still has no invoice recorded olderThan after it opened: the process
+// stopped between taking the credit and recording the invoice, so no webhook
+// will return it. Each order stays open, as with ReturnOrderCredit, so if
+// BTCPay did make an invoice and it is paid, settling takes the credit again.
+// It returns how many orders and sats it returned; on an error, those
+// returned before it.
 func (s *Storage) ReturnAbandonedOrderCredits(ctx context.Context, olderThan time.Duration) (int, int64, error) {
-	return 0, 0, nil
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT order_id FROM address_orders
+		WHERE outcome = 'open' AND credit_held AND invoice_id IS NULL
+		  AND created_at < NOW() - make_interval(secs => $1)
+	`, olderThan.Seconds())
+	if err != nil {
+		return 0, 0, fmt.Errorf("failed to find abandoned orders: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return 0, 0, fmt.Errorf("failed to read abandoned order: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, 0, fmt.Errorf("failed to read abandoned orders: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, 0, fmt.Errorf("failed to read abandoned orders: %w", err)
+	}
+
+	n, total := 0, int64(0)
+	for _, id := range ids {
+		// ReturnOrderCredit locks the row and checks it again.
+		returned, err := s.ReturnOrderCredit(ctx, id)
+		if err != nil {
+			return n, total, fmt.Errorf("order %s: %w", id, err)
+		}
+		if returned > 0 {
+			n++
+			total += returned
+		}
+	}
+	return n, total, nil
 }
 
 // CreditOrderPartPayment credits the buyer of an open order for what has
