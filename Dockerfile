@@ -21,6 +21,7 @@ COPY internal/ internal/
 
 # Build the binary
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o cloistr-address ./cmd/address
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o cloistr-me-migrate ./cmd/migrate
 
 # Runtime stage
 FROM registry.aegis-hq.xyz/coldforge/cloistr-me/alpine:latest
@@ -31,8 +32,10 @@ WORKDIR /app
 
 # Copy binary from builder
 COPY --from=builder /build/cloistr-address .
+# Applies migrations at pod start (the init container runs it).
+COPY --from=builder /build/cloistr-me-migrate .
 
-# Copy migrations (optional, for debugging)
+# Migrations, applied by cloistr-me-migrate
 COPY db/ db/
 
 # Health check

@@ -3,13 +3,20 @@ package migrate
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
+	"time"
+
+	"github.com/lib/pq"
 )
 
 // DefaultTable records the migrations applied. It is named for this service
@@ -49,21 +56,135 @@ func Files(dir string) ([]string, error) {
 	return files, nil
 }
 
-// Run applies the migrations. (Placeholder: today's behaviour, every file
-// on every start.)
+// Run applies the migrations not yet recorded, holding an advisory lock so
+// that a second starter waits and then finds them applied. A file is recorded
+// with its sha256 after psql applies it; a file that fails is not recorded,
+// and the next start runs it again. If a file already recorded has changed,
+// Run refuses before applying anything: an applied migration is never edited,
+// a new file is added instead.
+//
+// The first run against a database with no record applies every file, as
+// every start did before; the files are idempotent.
 func (r *Runner) Run(ctx context.Context) (*Result, error) {
+	table := r.Table
+	if table == "" {
+		table = DefaultTable
+	}
+	key := r.LockKey
+	if key == 0 {
+		key = DefaultLockKey
+	}
 	files, err := Files(r.Dir)
 	if err != nil {
 		return nil, err
 	}
+
+	// One connection for the lock: a session-level advisory lock belongs to
+	// the session that took it, and is released if that connection drops.
+	conn, err := r.DB.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	waitStart := time.Now()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, key); err != nil {
+		return nil, fmt.Errorf("take migration lock: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock($1)`, key)
+	}()
+	slog.Info("migration lock taken", "waited_ms", time.Since(waitStart).Milliseconds())
+
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`
+		CREATE TABLE IF NOT EXISTS %s (
+			filename    TEXT PRIMARY KEY,
+			checksum    TEXT NOT NULL,
+			applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			duration_ms BIGINT NOT NULL
+		)`, pq.QuoteIdentifier(table))); err != nil {
+		return nil, fmt.Errorf("create %s: %w", table, err)
+	}
+	applied, err := recorded(ctx, conn, table)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check every recorded file first, so a changed one stops the run before
+	// anything is applied.
+	sums := make(map[string]string, len(files))
+	var changed []string
+	for _, f := range files {
+		sum, err := checksum(f)
+		if err != nil {
+			return nil, err
+		}
+		name := filepath.Base(f)
+		sums[name] = sum
+		if old, ok := applied[name]; ok && old != sum {
+			changed = append(changed, fmt.Sprintf("%s (recorded %s, now %s)", name, short(old), short(sum)))
+		}
+	}
+	if len(changed) > 0 {
+		return nil, fmt.Errorf("%w: %s; add a new migration instead of editing an applied one",
+			ErrChecksumMismatch, strings.Join(changed, ", "))
+	}
+
 	res := &Result{}
 	for _, f := range files {
-		if err := r.Apply(ctx, f); err != nil {
-			return res, fmt.Errorf("%s: %w", filepath.Base(f), err)
+		name := filepath.Base(f)
+		if _, ok := applied[name]; ok {
+			res.Skipped = append(res.Skipped, name)
+			continue
 		}
-		res.Applied = append(res.Applied, filepath.Base(f))
+		start := time.Now()
+		if err := r.Apply(ctx, f); err != nil {
+			slog.Error("migration failed", "file", name, "duration_ms", time.Since(start).Milliseconds(), "error", err)
+			return res, fmt.Errorf("%s: %w", name, err)
+		}
+		took := time.Since(start).Milliseconds()
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(
+			`INSERT INTO %s (filename, checksum, duration_ms) VALUES ($1, $2, $3)`, pq.QuoteIdentifier(table)),
+			name, sums[name], took); err != nil {
+			return res, fmt.Errorf("record %s: %w", name, err)
+		}
+		slog.Info("migration applied", "file", name, "duration_ms", took)
+		res.Applied = append(res.Applied, name)
 	}
 	return res, nil
+}
+
+func recorded(ctx context.Context, conn *sql.Conn, table string) (map[string]string, error) {
+	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`SELECT filename, checksum FROM %s`, pq.QuoteIdentifier(table)))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", table, err)
+	}
+	defer func() { _ = rows.Close() }()
+	got := map[string]string{}
+	for rows.Next() {
+		var name, sum string
+		if err := rows.Scan(&name, &sum); err != nil {
+			return nil, fmt.Errorf("read %s: %w", table, err)
+		}
+		got[name] = sum
+	}
+	return got, rows.Err()
+}
+
+func checksum(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func short(sum string) string {
+	if len(sum) > 12 {
+		return sum[:12]
+	}
+	return sum
 }
 
 // PSQL returns an Apply that runs a file with psql, stopping at the first
