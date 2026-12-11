@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -140,13 +141,14 @@ func (s *Storage) SetOrderInvoice(ctx context.Context, orderID, invoiceID string
 // stopped between taking the credit and recording the invoice, so no webhook
 // will return it. Each order stays open, as with ReturnOrderCredit, so if
 // BTCPay did make an invoice and it is paid, settling takes the credit again.
-// It returns how many orders and sats it returned; on an error, those
-// returned before it.
+// It returns how many orders and sats it returned, and an error naming each
+// order it could not return; those stay held, and the next sweep tries again.
 func (s *Storage) ReturnAbandonedOrderCredits(ctx context.Context, olderThan time.Duration) (int, int64, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT order_id FROM address_orders
 		WHERE outcome = 'open' AND credit_held AND invoice_id IS NULL
 		  AND created_at < NOW() - make_interval(secs => $1)
+		ORDER BY created_at, order_id
 	`, olderThan.Seconds())
 	if err != nil {
 		return 0, 0, fmt.Errorf("failed to find abandoned orders: %w", err)
@@ -167,19 +169,24 @@ func (s *Storage) ReturnAbandonedOrderCredits(ctx context.Context, olderThan tim
 		return 0, 0, fmt.Errorf("failed to read abandoned orders: %w", err)
 	}
 
+	// An order that fails is logged and left held for the next sweep; the
+	// others still go back.
 	n, total := 0, int64(0)
+	var errs []error
 	for _, id := range ids {
 		// ReturnOrderCredit locks the row and checks it again.
 		returned, err := s.ReturnOrderCredit(ctx, id)
 		if err != nil {
-			return n, total, fmt.Errorf("order %s: %w", id, err)
+			slog.Error("failed to return credit of order with no invoice", "order_id", id, "error", err)
+			errs = append(errs, fmt.Errorf("order %s: %w", id, err))
+			continue
 		}
 		if returned > 0 {
 			n++
 			total += returned
 		}
 	}
-	return n, total, nil
+	return n, total, errors.Join(errs...)
 }
 
 // CreditOrderPartPayment credits the buyer of an open order for what has
