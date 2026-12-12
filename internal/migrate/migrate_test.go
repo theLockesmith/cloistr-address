@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	_ "github.com/lib/pq"
 )
@@ -214,5 +215,123 @@ func TestRun_AFailedFileIsRetriedNextStart(t *testing.T) {
 	}
 	if got := f.runs()["001_up.sql"]; got != 1 {
 		t.Errorf("001_up.sql applied %d times, want 1", got)
+	}
+}
+
+// withIdleSessionTimeout returns url with idle_session_timeout set for every
+// session it opens, as Patroni sets it cluster-wide (300 s in production).
+func withIdleSessionTimeout(t *testing.T, url, timeout string) string {
+	t.Helper()
+	sep := "?"
+	if strings.Contains(url, "?") {
+		sep = "&"
+	}
+	return url + sep + "options=" + strings.ReplaceAll("-c idle_session_timeout="+timeout, " ", "%20")
+}
+
+// A file that runs longer than idle_session_timeout must not let the idle
+// lock session be killed: that releases the lock, and a second starter then
+// applies the same file at the same time.
+func TestRun_LockSurvivesIdleSessionTimeout(t *testing.T) {
+	f := newFixture(t, 2)
+	f.write(1, "SELECT pg_sleep(2.5);") // longer than the 1 s timeout below
+	url := withIdleSessionTimeout(t, f.url, "1000")
+
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			db, err := sql.Open("postgres", url)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer func() { _ = db.Close() }()
+			r := &Runner{DB: db, Dir: f.dir, Table: f.table, LockKey: f.lockKey, Apply: PSQL(f.url)}
+			_, errs[i] = r.Run(context.Background())
+		}(i)
+		time.Sleep(300 * time.Millisecond) // the first one takes the lock
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("starter %d: %v", i, err)
+		}
+	}
+	f.wantEachOnce(2)
+}
+
+// A starter that waits on a hung holder gives up after LockTimeout, loudly,
+// instead of waiting forever.
+func TestRun_LockWaitHasADeadline(t *testing.T) {
+	f := newFixture(t, 1)
+	holder, err := f.open().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.ExecContext(context.Background(), `SELECT pg_advisory_lock($1)`, f.lockKey); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = holder.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, f.lockKey)
+		_ = holder.Close()
+	})
+
+	r := f.runner()
+	r.LockTimeout = 500 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { _, err := r.Run(context.Background()); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLockTimeout) {
+			t.Fatalf("err = %v, want ErrLockTimeout", err)
+		}
+		if !strings.Contains(err.Error(), "500ms") {
+			t.Errorf("error %q does not say how long it waited", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting for the lock after 5s; LockTimeout was 500ms")
+	}
+	if got := f.runs(); len(got) != 0 {
+		t.Errorf("applied %v while another starter held the lock", got)
+	}
+}
+
+// A .sql file the runner would skip is refused, so nobody adds one by mistake.
+func TestRun_AStraySQLFileIsRefused(t *testing.T) {
+	f := newFixture(t, 2)
+	if err := os.WriteFile(filepath.Join(f.dir, "003_extra.sql"), []byte("SELECT 1;"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.runner().Run(context.Background())
+	if !errors.Is(err, ErrStrayFile) {
+		t.Fatalf("err = %v, want ErrStrayFile", err)
+	}
+	if !strings.Contains(err.Error(), "003_extra.sql") {
+		t.Errorf("error %q does not name the file", err)
+	}
+	if got := f.runs(); len(got) != 0 {
+		t.Errorf("applied %v despite the stray file", got)
+	}
+}
+
+// *_down.sql files are allowed in the folder and never run.
+func TestRun_DownFilesAreAllowedAndNotRun(t *testing.T) {
+	f := newFixture(t, 1)
+	if err := os.WriteFile(filepath.Join(f.dir, "001_down.sql"), []byte("SELECT 1/0;"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.runner().Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.wantEachOnce(1)
+}
+
+// The repository's own migrations folder holds only files the runner runs.
+func TestRepoMigrationsFolderHasNoStrayFiles(t *testing.T) {
+	if _, err := Files(filepath.Join("..", "..", "db", "migrations")); err != nil {
+		t.Fatal(err)
 	}
 }

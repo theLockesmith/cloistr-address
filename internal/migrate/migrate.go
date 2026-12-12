@@ -31,6 +31,17 @@ const DefaultLockKey int64 = 0x636c6f6973747200 // "cloistr\x00"
 // changed since. Nothing is applied then.
 var ErrChecksumMismatch = errors.New("an applied migration has changed")
 
+// ErrLockTimeout is returned when another starter held the migration lock
+// for longer than the Runner's LockTimeout. Nothing is applied then.
+var ErrLockTimeout = errors.New("timed out waiting for the migration lock")
+
+// ErrStrayFile is returned when the migrations folder holds a .sql file that
+// is neither *_up.sql nor *_down.sql: the runner would silently skip it.
+var ErrStrayFile = errors.New("migrations folder has a .sql file the runner does not run")
+
+// DefaultLockTimeout is how long a starter waits for another to finish.
+const DefaultLockTimeout = 15 * time.Minute
+
 // Runner applies the *_up.sql files in Dir, in name order.
 type Runner struct {
 	DB      *sql.DB
@@ -38,6 +49,9 @@ type Runner struct {
 	Table   string                                       // DefaultTable when empty
 	LockKey int64                                        // DefaultLockKey when 0
 	Apply   func(ctx context.Context, path string) error // runs one file
+	// LockTimeout bounds the wait for another starter's lock;
+	// DefaultLockTimeout when 0.
+	LockTimeout time.Duration
 }
 
 // Result lists the files a run applied and those it skipped as applied.
