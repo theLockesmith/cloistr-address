@@ -60,11 +60,27 @@ type Result struct {
 	Skipped []string
 }
 
-// Files lists the *_up.sql files in dir, in name order.
+// Files lists the *_up.sql files in dir, in name order. Any other .sql file
+// except *_down.sql is refused with ErrStrayFile, so a migration in a style
+// the runner ignores cannot be added unnoticed.
 func Files(dir string) ([]string, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "*_up.sql"))
+	all, err := filepath.Glob(filepath.Join(dir, "*.sql"))
 	if err != nil {
 		return nil, err
+	}
+	var files, stray []string
+	for _, f := range all {
+		switch name := filepath.Base(f); {
+		case strings.HasSuffix(name, "_up.sql"):
+			files = append(files, f)
+		case strings.HasSuffix(name, "_down.sql"):
+		default:
+			stray = append(stray, name)
+		}
+	}
+	if len(stray) > 0 {
+		sort.Strings(stray)
+		return nil, fmt.Errorf("%w: %s; name migrations NNN_up.sql", ErrStrayFile, strings.Join(stray, ", "))
 	}
 	sort.Strings(files)
 	return files, nil
@@ -88,6 +104,10 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 	if key == 0 {
 		key = DefaultLockKey
 	}
+	lockTimeout := r.LockTimeout
+	if lockTimeout == 0 {
+		lockTimeout = DefaultLockTimeout
+	}
 	files, err := Files(r.Dir)
 	if err != nil {
 		return nil, err
@@ -101,8 +121,27 @@ func (r *Runner) Run(ctx context.Context) (*Result, error) {
 	}
 	defer func() { _ = conn.Close() }()
 
+	// This session sits idle while psql applies each file. The server's
+	// idle_session_timeout (Patroni sets 300 s) would end it during a slow
+	// file, dropping the lock and letting a second starter apply the same
+	// file at once; switch it off for this session.
+	if _, err := conn.ExecContext(ctx, `SET idle_session_timeout = 0`); err != nil {
+		return nil, fmt.Errorf("disable idle_session_timeout on the lock session: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `RESET idle_session_timeout`)
+	}()
+
 	waitStart := time.Now()
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, key); err != nil {
+	lockCtx, cancel := context.WithTimeout(ctx, lockTimeout)
+	_, err = conn.ExecContext(lockCtx, `SELECT pg_advisory_lock($1)`, key)
+	timedOut := lockCtx.Err() == context.DeadlineExceeded
+	cancel()
+	if err != nil {
+		if timedOut {
+			return nil, fmt.Errorf("%w: another starter held it for %s; it may be hung (check pg_locks for advisory lock %d)",
+				ErrLockTimeout, lockTimeout, key)
+		}
 		return nil, fmt.Errorf("take migration lock: %w", err)
 	}
 	defer func() {
